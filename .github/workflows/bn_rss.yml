@@ -1,0 +1,1225 @@
+name: Build Bangla Reader OS (ESP32-S3 GuestOS)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python & PlatformIO
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Tools & Fonts
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y git unzip curl fonts-noto-core fonts-roboto-unhinted
+          pip3 install --upgrade platformio
+
+      - name: Prepare Bangla OS Project
+        run: |
+          mkdir -p bn_os/src bn_os/include bn_os/lib/harfbuzz bn_os/lib/miniz
+
+          cat << 'EOF' > bn_os/partitions.csv
+          # Name,   Type, SubType, Offset,   Size,     Flags
+          nvs,      data, nvs,     0x9000,   0x6000,
+          otadata,  data, ota,     0xf000,   0x2000,
+          app0,     app,  ota_0,   0x20000,  0x500000,
+          vfs,      data, fat,     0x720000, 0x8e0000,
+          EOF
+
+          git clone --depth 1 https://github.com/harfbuzz/harfbuzz.git hb_tmp
+          cp -r hb_tmp/src bn_os/lib/harfbuzz/src
+          rm -rf hb_tmp
+          cat << 'EOF' > bn_os/lib/harfbuzz/library.json
+          {"name":"harfbuzz","version":"1.0.0","build":{"includeDir":"src","srcDir":"src","srcFilter":["+<harfbuzz.cc>"],"flags":["-DNDEBUG","-DHB_TINY","-DHB_NO_MT","-DHB_NO_FEATURES_H","-mtext-section-literals","-mlongcalls","-Os"]}}
+          EOF
+
+          curl -sSfL "https://github.com/richgel999/miniz/releases/download/3.0.2/miniz-3.0.2.zip" -o miniz.zip
+          unzip -q miniz.zip miniz.h miniz.c -d bn_os/lib/miniz/
+          rm -f miniz.zip
+          python3 - << 'PYEOF'
+          import re
+          for fn in ("bn_os/lib/miniz/miniz.h", "bn_os/lib/miniz/miniz.c"):
+              s = open(fn, encoding="utf-8", errors="ignore").read()
+              open(fn, "w", encoding="utf-8").write(re.sub(r'\b(tdefl_|tinfl_)', r'ep_\1', s))
+          PYEOF
+          cat << 'EOF' > bn_os/lib/miniz/library.json
+          {"name":"miniz","version":"3.0.2","build":{"flags":["-DNDEBUG","-DMINIZ_NO_DEFLATE_APIS","-DMINIZ_NO_ARCHIVE_WRITING_APIS","-DMINIZ_NO_ZLIB_COMPATIBLE_NAMES","-Os"]}}
+          EOF
+
+          curl -sSfL "https://raw.githubusercontent.com/nothings/stb/master/stb_truetype.h" -o bn_os/include/stb_truetype.h
+
+          python3 - << 'PYEOF'
+          import os, urllib.request
+          def get_f(names, url, out):
+              for r, _, fs in os.walk("/usr/share/fonts"):
+                  for nm in names:
+                      if nm in fs: return open(os.path.join(r, nm), "rb").read()
+              urllib.request.urlretrieve(url, out)
+              return open(out, "rb").read()
+          bn = get_f(("NotoSansBengali-Regular.ttf", "NotoSansBengaliUI-Regular.ttf"), "https://cdn.flexmonster.com/fonts/NotoSansBengali-Regular.ttf", "bn.ttf")
+          en = get_f(("Roboto-Regular.ttf", "NotoSans-Regular.ttf"), "https://github.com/google/fonts/raw/main/apache/roboto/static/Roboto-Regular.ttf", "en.ttf")
+          def arr(nm, d):
+              lines = [f"const unsigned int {nm}_len={len(d)};\nconst unsigned char {nm}[]={{\n"]
+              lines += ["  " + ",".join(f"0x{b:02x}" for b in d[i:i+16]) + ",\n" for i in range(0, len(d), 16)]
+              return "".join(lines) + "};\n"
+          open("bn_os/include/fonts_data.h", "w").write("#pragma once\n" + arr("font_bn_ttf", bn) + arr("font_en_ttf", en))
+          print(f"Fonts: BN={len(bn)} EN={len(en)}")
+          PYEOF
+
+          cat << 'EOF' > bn_os/platformio.ini
+          [env:esp32-s3-bangla]
+          platform = espressif32
+          board = esp32-s3-devkitc-1
+          framework = arduino
+          board_build.flash_mode = qio
+          board_build.f_flash = 80000000L
+          board_upload.flash_size = 16MB
+          board_build.arduino.memory_type = qio_opi
+          board_build.partitions = partitions.csv
+          board_build.filesystem = littlefs
+          build_unflags = -std=gnu++11
+          build_flags =
+            -std=gnu++17 -Os -DNDEBUG -mtext-section-literals -mlongcalls
+            -ffunction-sections -fdata-sections -Wl,--gc-sections
+            -DBOARD_HAS_PSRAM -mfix-esp32-psram-cache-issue -DCORE_DEBUG_LEVEL=0
+            -DHB_TINY -DHB_NO_MT -DHB_NO_FEATURES_H
+            -DMINIZ_NO_DEFLATE_APIS -DMINIZ_NO_ARCHIVE_WRITING_APIS -DMINIZ_NO_ZLIB_COMPATIBLE_NAMES
+          lib_deps =
+            lovyan03/LovyanGFX @ ^1.1.16
+            bblanchon/ArduinoJson @ ^7.2.0
+          EOF
+
+          cat << 'EOF' > bn_os/src/main.cpp
+          #define LGFX_USE_V1
+          #define STB_TRUETYPE_IMPLEMENTATION
+          #define STBTT_malloc(x, u) ((void)(u), psramFound() ? ps_malloc(x) : malloc(x))
+          #define STBTT_free(x, u)   ((void)(u), free(x))
+
+          #include <LovyanGFX.hpp>
+          #include <Arduino.h>
+          #include <WiFi.h>
+          #include <WiFiClientSecure.h>
+          #include <HTTPClient.h>
+          #include <FS.h>
+          #include <LittleFS.h>
+          #include <ArduinoJson.h>
+          #include <esp_ota_ops.h>
+          #include <esp_partition.h>
+          #include <vector>
+          #include <math.h>
+          #include <hb.h>
+          #include "stb_truetype.h"
+          #include "miniz.h"
+          #include "fonts_data.h"
+
+          // READER THEMES (EDIT HERE): {Name, BG, Text, Sub, Accent, Rule, Hint}
+          struct ReaderTheme { const char* name; uint16_t bg, fg, sub, acc, rule, hint; };
+          static const ReaderTheme THEMES[4] = {
+            {"OLED",    0x0000, 0xDEDB, 0x9CF3, 0x05E6, 0x2945, 0x8410},
+            {"AMBER",   0x0000, 0xFD6E, 0xC3C9, 0xFB45, 0x3902, 0x9AE7},
+            {"CRIMSON", 0x0000, 0xFBCD, 0xB247, 0xF9E6, 0x38A2, 0x8A07},
+            {"GREEN",   0x0000, 0x7FB5, 0x44CD, 0x07EC, 0x1184, 0x3BE9}
+          };
+          // Muted frosted-dark UI colors on pure black (#000000) - ZERO blinding white, ZERO blue
+          static const uint16_t COL_BLACK   = 0x0000;
+          static const uint16_t COL_CARD_BG = 0x2104; // Muted frosted charcoal (#202020)
+          static const uint16_t COL_CARD_LT = 0x2945; // Muted warm slate-charcoal (#282828)
+          static const uint16_t COL_CARD_BD = 0x4208; // Soft neutral border (#404040)
+          static const uint16_t COL_TXT     = 0xDEDB; // High-visibility muted off-white (#DDDDD8)
+          static const uint16_t COL_BORDER  = 0x2945;
+          static const uint16_t COL_YELLOW  = 0xF6C0; // Warm muted gold-yellow selector
+          static const uint16_t COL_GREEN   = 0x05E6; // Rich emerald green
+          static const uint16_t COL_DGREEN  = 0x0345;
+          static const uint16_t COL_AMBER   = 0xEC80; // Muted amber
+          static const uint16_t COL_RED     = 0xC800; // Muted crimson
+          static const uint16_t COL_WHITE   = 0xDEDB;
+          static const uint16_t COL_GRAY    = 0x9492;
+
+          class LGFX : public lgfx::LGFX_Device {
+            lgfx::Panel_ILI9341 _panel; lgfx::Bus_SPI _bus; lgfx::Light_PWM _light;
+          public:
+            LGFX() {
+              { auto c=_bus.config(); c.spi_host=SPI2_HOST; c.spi_mode=0; c.freq_write=40000000;
+                c.pin_sclk=12; c.pin_mosi=11; c.pin_miso=13; c.pin_dc=8; _bus.config(c); _panel.setBus(&_bus); }
+              { auto c=_panel.config(); c.pin_cs=10; c.pin_rst=9; c.memory_width=320; c.memory_height=240;
+                c.panel_width=320; c.panel_height=240; c.offset_rotation=0; c.rgb_order=true; c.invert=false; _panel.config(c); }
+              { auto c=_light.config(); c.pin_bl=7; _light.config(c); _panel.setLight(&_light); }
+              setPanel(&_panel);
+            }
+          };
+          LGFX tft; LGFX_Sprite fb(&tft); uint16_t *fb_buf=nullptr;
+
+          #define PIN_JOY_X 1
+          #define PIN_JOY_Y 2
+          #define PIN_B1 5
+          #define PIN_B2 6
+          #define PIN_B3 40
+          #define CFG_PATH "/cfg/bangla_os.json"
+          #define WIFI_CFG_JSON "/cfg/wifi.json"
+          #define MIN_BL 5
+          #define MAX_BL 65
+          #define IDLE_OFF_MS 60000UL
+
+          struct PsramAllocator : ArduinoJson::Allocator {
+            void* allocate(size_t s) override { return psramFound() ? ps_malloc(s) : malloc(s); }
+            void deallocate(void* p) override { free(p); }
+            void* reallocate(void* p, size_t s) override { return psramFound() ? ps_realloc(p, s) : realloc(p, s); }
+          };
+          static PsramAllocator psram_alloc;
+
+          struct CachedGlyph { uint32_t key; int16_t w, h, x0, y0; uint8_t *alpha; };
+          #define GLYPH_CACHE_SZ 768
+          static CachedGlyph g_cache[GLYPH_CACHE_SZ]; static int g_cache_next=0;
+          static hb_blob_t *hb_bn_blob=nullptr, *hb_en_blob=nullptr;
+          static hb_face_t *hb_bn_face=nullptr, *hb_en_face=nullptr;
+          static hb_font_t *hb_bn_font=nullptr, *hb_en_font=nullptr;
+          static hb_buffer_t *g_hb_buf=nullptr; static stbtt_fontinfo stb_bn, stb_en;
+
+          void initTextEngine() {
+            memset(g_cache, 0, sizeof(g_cache));
+            stbtt_InitFont(&stb_bn, font_bn_ttf, 0); stbtt_InitFont(&stb_en, font_en_ttf, 0);
+            hb_bn_blob=hb_blob_create((const char*)font_bn_ttf, font_bn_ttf_len, HB_MEMORY_MODE_READONLY, nullptr, nullptr);
+            hb_bn_face=hb_face_create(hb_bn_blob, 0); hb_bn_font=hb_font_create(hb_bn_face);
+            hb_en_blob=hb_blob_create((const char*)font_en_ttf, font_en_ttf_len, HB_MEMORY_MODE_READONLY, nullptr, nullptr);
+            hb_en_face=hb_face_create(hb_en_blob, 0); hb_en_font=hb_font_create(hb_en_face);
+            g_hb_buf=hb_buffer_create();
+          }
+
+          static inline float getFontScale(uint8_t fid, uint8_t px) {
+            return stbtt_ScaleForMappingEmToPixels((fid==0) ? &stb_bn : &stb_en, (float)px);
+          }
+
+          static CachedGlyph* getGlyphBitmap(uint8_t fid, uint8_t px, uint32_t gid) {
+            uint32_t key=((uint32_t)fid<<24)|((uint32_t)px<<16)|(gid&0xFFFF);
+            for (int i=0;i<GLYPH_CACHE_SZ;i++) if (g_cache[i].key==key && g_cache[i].alpha) return &g_cache[i];
+            CachedGlyph &s=g_cache[g_cache_next]; g_cache_next=(g_cache_next+1)%GLYPH_CACHE_SZ;
+            if (s.alpha) { free(s.alpha); s.alpha=nullptr; }
+            stbtt_fontinfo *info=(fid==0)?&stb_bn:&stb_en;
+            float sc=getFontScale(fid, px); int x0,y0,x1,y1;
+            stbtt_GetGlyphBitmapBox(info, gid, sc, sc, &x0, &y0, &x1, &y1);
+            int w=x1-x0, h=y1-y0;
+            s.key=key; s.x0=x0; s.y0=y0; s.w=w; s.h=h;
+            if (w>0 && h>0 && w<=96 && h<=96) {
+              s.alpha=(uint8_t*)(psramFound()?ps_malloc(w*h):malloc(w*h));
+              if (s.alpha) { memset(s.alpha,0,w*h); stbtt_MakeGlyphBitmap(info,s.alpha,w,h,w,sc,sc,gid); }
+            }
+            return &s;
+          }
+
+          static inline bool isBengaliCP(uint32_t cp) { return (cp>=0x0980 && cp<=0x09FF) || cp==0x200C || cp==0x200D; }
+
+          static int nextUTF8(const char *s, int &idx, int len, uint32_t &cp) {
+            if (idx>=len) return 0;
+            uint8_t c=(uint8_t)s[idx];
+            if (c<0x80) { cp=c; idx++; return 1; }
+            if ((c&0xE0)==0xC0 && idx+1<len) { cp=((c&0x1F)<<6)|((uint8_t)s[idx+1]&0x3F); idx+=2; return 1; }
+            if ((c&0xF0)==0xE0 && idx+2<len) { cp=((c&0x0F)<<12)|(((uint8_t)s[idx+1]&0x3F)<<6)|((uint8_t)s[idx+2]&0x3F); idx+=3; return 1; }
+            if ((c&0xF8)==0xF0 && idx+3<len) { cp=((c&0x07)<<18)|(((uint8_t)s[idx+1]&0x3F)<<12)|(((uint8_t)s[idx+2]&0x3F)<<6)|((uint8_t)s[idx+3]&0x3F); idx+=4; return 1; }
+            cp='?'; idx++; return 1;
+          }
+
+          struct TextRun { int start, length; uint8_t fid; };
+          static void itemizeUTF8(const char *s, int len, std::vector<TextRun> &runs) {
+            runs.clear(); int i=0, rs=0; uint8_t cf=1; bool hr=false;
+            while (i<len) {
+              int pi=i; uint32_t cp=0; nextUTF8(s,i,len,cp);
+              bool bn=isBengaliCP(cp), neu=(cp==' '||cp=='\t'||cp==','||cp=='.'||cp==':'||cp=='-'||cp=='!'||cp=='?');
+              uint8_t tf=bn?0:(neu&&hr?cf:1);
+              if (!hr) { cf=tf; rs=pi; hr=true; }
+              else if (tf!=cf) { runs.push_back({rs,pi-rs,cf}); cf=tf; rs=pi; }
+            }
+            if (hr && len>rs) runs.push_back({rs,len-rs,cf});
+          }
+
+          static inline void blendPixel565(int x, int y, uint8_t a, uint8_t fr, uint8_t fg, uint8_t fb_c) {
+            if ((unsigned)x>=320 || (unsigned)y>=240 || a<12) return;
+            uint16_t *p=&fb_buf[y*320+x];
+            if (a>=244) { *p=__builtin_bswap16(((fr&0xF8)<<8)|((fg&0xFC)<<3)|(fb_c>>3)); return; }
+            uint16_t raw=__builtin_bswap16(*p); uint16_t inv=255-a;
+            uint8_t r=(fr*a+((raw>>8)&0xF8)*inv)>>8, g=(fg*a+((raw>>3)&0xFC)*inv)>>8, b=(fb_c*a+((raw<<3)&0xF8)*inv)>>8;
+            *p=__builtin_bswap16(((r&0xF8)<<8)|((g&0xFC)<<3)|(b>>3));
+          }
+
+          int measureUTF8(const String &str, uint8_t px) {
+            int len=str.length(); if (!len) return 0;
+            const char *s=str.c_str(); std::vector<TextRun> runs; itemizeUTF8(s,len,runs);
+            float tw=0;
+            for (auto &run:runs) {
+              hb_buffer_clear_contents(g_hb_buf);
+              hb_buffer_add_utf8(g_hb_buf, s+run.start, run.length, 0, run.length);
+              hb_buffer_set_direction(g_hb_buf, HB_DIRECTION_LTR);
+              hb_buffer_set_script(g_hb_buf, run.fid==0?HB_SCRIPT_BENGALI:HB_SCRIPT_LATIN);
+              hb_buffer_set_language(g_hb_buf, hb_language_from_string(run.fid==0?"bn":"en",-1));
+              hb_shape(run.fid==0?hb_bn_font:hb_en_font, g_hb_buf, nullptr, 0);
+              unsigned int cnt=0; hb_glyph_position_t *pos=hb_buffer_get_glyph_positions(g_hb_buf,&cnt);
+              float sc=getFontScale(run.fid,px);
+              for (unsigned int i=0;i<cnt;i++) tw+=pos[i].x_advance*sc;
+            }
+            return (int)ceilf(tw);
+          }
+
+          int drawUTF8(const String &str, int x, int y_top, uint8_t px, uint16_t col565, int max_x=316, bool ellipsis=false) {
+            int len=str.length(); if (!len) return 0;
+            uint8_t fr=(col565>>8)&0xF8; fr|=(fr>>5); uint8_t fg=(col565>>3)&0xFC; fg|=(fg>>6); uint8_t fb_c=(col565<<3)&0xF8; fb_c|=(fb_c>>5);
+            const char *s=str.c_str(); std::vector<TextRun> runs; itemizeUTF8(s,len,runs);
+            float pen_x=(float)x, base_y=(float)y_top+(float)px*0.90f;
+            for (auto &run:runs) {
+              hb_buffer_clear_contents(g_hb_buf);
+              hb_buffer_add_utf8(g_hb_buf, s+run.start, run.length, 0, run.length);
+              hb_buffer_set_direction(g_hb_buf, HB_DIRECTION_LTR);
+              hb_buffer_set_script(g_hb_buf, run.fid==0?HB_SCRIPT_BENGALI:HB_SCRIPT_LATIN);
+              hb_buffer_set_language(g_hb_buf, hb_language_from_string(run.fid==0?"bn":"en",-1));
+              hb_shape(run.fid==0?hb_bn_font:hb_en_font, g_hb_buf, nullptr, 0);
+              unsigned int cnt=0;
+              hb_glyph_info_t *info=hb_buffer_get_glyph_infos(g_hb_buf,&cnt);
+              hb_glyph_position_t *pos=hb_buffer_get_glyph_positions(g_hb_buf,&cnt);
+              float sc=getFontScale(run.fid,px);
+              for (unsigned int i=0;i<cnt;i++) {
+                float adv=pos[i].x_advance*sc;
+                if (ellipsis && pen_x+adv>max_x-10) { drawUTF8("..",(int)pen_x,y_top,px,col565,320,false); return (int)pen_x; }
+                if (pen_x>max_x) break;
+                CachedGlyph *cg=getGlyphBitmap(run.fid,px,info[i].codepoint);
+                if (cg && cg->alpha && cg->w>0 && cg->h>0) {
+                  int gx=(int)lroundf(pen_x+pos[i].x_offset*sc)+cg->x0, gy=(int)lroundf(base_y-pos[i].y_offset*sc)+cg->y0;
+                  for (int r=0;r<cg->h;r++) {
+                    int py=gy+r; if ((unsigned)py>=240) continue;
+                    for (int c=0;c<cg->w;c++) {
+                      int px_x=gx+c; if (px_x>=max_x) continue;
+                      uint8_t a=cg->alpha[r*cg->w+c];
+                      if (a>=12) blendPixel565(px_x,py,a,fr,fg,fb_c);
+                    }
+                  }
+                }
+                pen_x+=adv;
+              }
+            }
+            return (int)pen_x-x;
+          }
+          void drawUTF8Right(const String &s, int rx, int y, uint8_t px, uint16_t c) { drawUTF8(s, rx-measureUTF8(s,px), y, px, c, rx+2, false); }
+          void drawUTF8Center(const String &s, int cx, int y, uint8_t px, uint16_t c) { drawUTF8(s, cx-(measureUTF8(s,px)/2), y, px, c, 318, false); }
+
+          static void appendUTF8(String &o, uint32_t cp) {
+            if (cp<0x80) o+=(char)cp;
+            else if (cp<0x800) { o+=(char)(0xC0|(cp>>6)); o+=(char)(0x80|(cp&0x3F)); }
+            else if (cp<0x10000) { o+=(char)(0xE0|(cp>>12)); o+=(char)(0x80|((cp>>6)&0x3F)); o+=(char)(0x80|(cp&0x3F)); }
+            else { o+=(char)(0xF0|(cp>>18)); o+=(char)(0x80|((cp>>12)&0x3F)); o+=(char)(0x80|((cp>>6)&0x3F)); o+=(char)(0x80|(cp&0x3F)); }
+          }
+
+          String urlEncode(const String &s) {
+            const char *hx="0123456789ABCDEF"; String o;
+            for (int i=0;i<(int)s.length();i++) {
+              uint8_t c=(uint8_t)s[i];
+              if (isalnum(c)||c=='-'||c=='_'||c=='.'||c=='~') o+=(char)c;
+              else if (c==' ') o+="%20";
+              else { o+='%'; o+=hx[(c>>4)&0xF]; o+=hx[c&0xF]; }
+            }
+            return o;
+          }
+
+          String decodeEntities(const String &in) {
+            if (in.indexOf('&')<0) return in;
+            String out; out.reserve(in.length()); int i=0, n=in.length();
+            while (i<n) {
+              int amp=in.indexOf('&',i); if (amp<0) { out+=in.substring(i); break; }
+              out+=in.substring(i,amp); int semi=in.indexOf(';',amp+1);
+              if (semi<0 || semi-amp>12) { out+='&'; i=amp+1; continue; }
+              String ent=in.substring(amp+1,semi);
+              if (ent=="amp") out+='&'; else if (ent=="lt") out+='<'; else if (ent=="gt") out+='>';
+              else if (ent=="quot") out+='"'; else if (ent=="apos"||ent=="#39") out+='\'';
+              else if (ent=="nbsp") out+=' '; else if (ent=="ndash"||ent=="mdash") out+='-';
+              else if (ent=="lsquo"||ent=="rsquo") out+='\''; else if (ent=="ldquo"||ent=="rdquo") out+='"';
+              else if (ent=="hellip") out+="...";
+              else if (ent.startsWith("#")) {
+                uint32_t code=(ent.length()>2&&(ent[1]=='x'||ent[1]=='X'))?strtoul(ent.c_str()+2,nullptr,16):strtoul(ent.c_str()+1,nullptr,10);
+                if (code>=32) appendUTF8(out,code); else out+=' ';
+              } else out+=' ';
+              i=semi+1;
+            }
+            return out;
+          }
+
+          String stripHtmlTags(const String &html) {
+            String out; out.reserve(html.length()/2+16); int i=0, n=html.length();
+            while (i<n) {
+              int lt=html.indexOf('<',i); if (lt<0) { out+=html.substring(i); break; }
+              out+=html.substring(i,lt); int gt=html.indexOf('>',lt+1); if (gt<0) break;
+              String tag=html.substring(lt+1,gt); tag.trim(); tag.toLowerCase();
+              if (tag.startsWith("script")||tag.startsWith("style")||tag.startsWith("head")) {
+                String tn=tag.startsWith("script")?"</script>":(tag.startsWith("style")?"</style>":"</head>");
+                int cl=html.indexOf(tn,gt+1); if (cl>=0) { i=cl+tn.length(); continue; }
+              }
+              if (tag.startsWith("p")||tag.startsWith("/p")||tag.startsWith("br")||tag.startsWith("div")||tag.startsWith("li")||tag.startsWith("h1")||tag.startsWith("h2")||tag.startsWith("h3")) out+='\n';
+              i=gt+1;
+            }
+            out=decodeEntities(out); out.replace("\r","");
+            String clean; clean.reserve(out.length()); int pos=0;
+            while (pos<(int)out.length()) {
+              int nl=out.indexOf('\n',pos); String ln=(nl<0)?out.substring(pos):out.substring(pos,nl);
+              ln.trim(); if (ln.length()>0) { if (clean.length()>0) clean+='\n'; clean+=ln; }
+              if (nl<0) break; pos=nl+1;
+            }
+            return clean;
+          }
+
+          int orig_bl=75, app_bl=50, theme_idx=0, font_sz=21;
+          unsigned long last_input_ms=0; bool screen_sleeping=false;
+          struct WifiCred { String ssid, pass; }; std::vector<WifiCred> wifi_creds;
+          struct SavedProg { String id, title, src, url, fmt; int ch, pg, pct; struct BM { int ch, pg; String snip; }; std::vector<BM> bms; };
+          std::vector<SavedProg> saved_books;
+          struct CustomFeed { String title, url; }; std::vector<CustomFeed> custom_blogs;
+
+          void setBacklight(int p) { p=constrain(p,0,100); tft.setBrightness(p==0?0:(p*255)/100); }
+          int normalizeFontSz(int v) { return (v==19||v==21||v==23||v==25||v==28)?v:21; }
+          int nextFontSz(int v) { return v==19?21:(v==21?23:(v==23?25:(v==25?28:19))); }
+
+          void addWifiCred(const String &ss, const String &pw) {
+            if (!ss.length()) return;
+            for (auto &w:wifi_creds) if (w.ssid==ss) { w.pass=pw; return; }
+            wifi_creds.push_back({ss, pw});
+          }
+
+          void saveWifiJson() {
+            LittleFS.mkdir("/cfg"); JsonDocument doc(&psram_alloc); JsonArray arr=doc.to<JsonArray>();
+            for (auto &w:wifi_creds) { JsonObject o=arr.add<JsonObject>(); o["ssid"]=w.ssid; o["pass"]=w.pass; }
+            File f=LittleFS.open(WIFI_CFG_JSON,"w"); if (f) { serializeJson(doc,f); f.close(); }
+          }
+
+          static String extractQuotedAfter(const String &ln, int from_idx) {
+            int q1=ln.indexOf('"',from_idx), sq1=ln.indexOf('\'',from_idx); char qc='"';
+            if (q1<0||(sq1>=0&&sq1<q1)) { q1=sq1; qc='\''; }
+            if (q1<0) return "";
+            int q2=ln.indexOf(qc,q1+1); return (q2>q1)?ln.substring(q1+1,q2):"";
+          }
+
+          void loadSharedConfigs() {
+            LittleFS.mkdir("/cfg");
+            File fb=LittleFS.open("/backlight.cfg","r");
+            if (fb) { String s=fb.readStringUntil('\n'); fb.close(); s.trim(); int v=s.toInt(); if (v>=5&&v<=100) orig_bl=v; }
+            app_bl=constrain(orig_bl,MIN_BL,MAX_BL); setBacklight(orig_bl);
+
+            wifi_creds.clear();
+            // 1. Parse /wifi_config.py FIRST (exact Build 1 proven logic, only ignoring full-line # comments)
+            File fw=LittleFS.open("/wifi_config.py","r");
+            if (fw) {
+              String py=fw.readString(); fw.close();
+              String vs="", vp="", cpy=""; int pos=0, n=py.length();
+              while (pos<n) {
+                int nl=py.indexOf('\n',pos); String ln=(nl<0)?py.substring(pos):py.substring(pos,nl); pos=(nl<0)?n:nl+1;
+                String tr=ln; tr.trim(); if (!tr.length()||tr.startsWith("#")) continue;
+                if (tr.startsWith("WIFI_SSID")||tr.startsWith("SSID")) { int eq=tr.indexOf('='); if (eq>=0) vs=extractQuotedAfter(tr,eq); }
+                else if (tr.startsWith("WIFI_PASS")||tr.startsWith("PASS")) { int eq=tr.indexOf('='); if (eq>=0) vp=extractQuotedAfter(tr,eq); }
+                cpy+=ln+"\n";
+              }
+              if (vs.length()) addWifiCred(vs,vp);
+              int d1=cpy.indexOf('{'), d2=cpy.indexOf('}',d1);
+              if (d1>=0 && d2>d1) {
+                String body=cpy.substring(d1+1,d2); int p=0;
+                while (p<(int)body.length()) {
+                  int q1=body.indexOf('"',p), sq1=body.indexOf('\'',p); char qc='"';
+                  if (q1<0||(sq1>=0&&sq1<q1)) { q1=sq1; qc='\''; } if (q1<0) break;
+                  int q2=body.indexOf(qc,q1+1); if (q2<0) break;
+                  String k=body.substring(q1+1,q2); int col=body.indexOf(':',q2+1); if (col<0) break;
+                  int p1=body.indexOf('"',col+1), sp1=body.indexOf('\'',col+1); char pc='"';
+                  if (p1<0||(sp1>=0&&sp1<p1)) { p1=sp1; pc='\''; } if (p1<0) break;
+                  int p2=body.indexOf(pc,p1+1); if (p2<0) break;
+                  String v=body.substring(p1+1,p2), kl=k; kl.toLowerCase();
+                  if (kl=="ssid") vs=v;
+                  else if (kl=="pass"||kl=="password"||kl=="psk") { if (vs.length()) addWifiCred(vs,v); }
+                  else addWifiCred(k,v);
+                  p=p2+1;
+                }
+              }
+            }
+            // 2. Also load /cfg/wifi.json
+            File fwj=LittleFS.open(WIFI_CFG_JSON,"r");
+            if (fwj) {
+              JsonDocument wd(&psram_alloc);
+              if (!deserializeJson(wd,fwj)) for (JsonObject o:wd.as<JsonArray>()) addWifiCred(o["ssid"].as<String>(), o["pass"].as<String>());
+              fwj.close();
+            }
+
+            File fc=LittleFS.open(CFG_PATH,"r");
+            if (fc) {
+              JsonDocument doc(&psram_alloc);
+              if (!deserializeJson(doc,fc)) {
+                theme_idx=doc["theme"]|0; if (theme_idx<0||theme_idx>=4) theme_idx=0;
+                font_sz=normalizeFontSz(doc["font"]|21);
+                saved_books.clear();
+                for (JsonObject s:doc["saved"].as<JsonArray>()) {
+                  SavedProg sp; sp.id=s["id"].as<String>(); sp.title=s["title"].as<String>(); sp.src=s["src"].as<String>();
+                  sp.url=s["url"].as<String>(); sp.fmt=s["fmt"].as<String>(); sp.ch=s["ch"]|0; sp.pg=s["pg"]|0; sp.pct=s["pct"]|0;
+                  for (JsonObject b:s["bms"].as<JsonArray>()) sp.bms.push_back({b["ch"]|0, b["pg"]|0, b["txt"].as<String>()});
+                  saved_books.push_back(sp);
+                }
+                custom_blogs.clear();
+                for (JsonObject cb:doc["blogs"].as<JsonArray>()) custom_blogs.push_back({cb["title"].as<String>(), cb["url"].as<String>()});
+              }
+              fc.close();
+            }
+          }
+
+          void saveCfg() {
+            LittleFS.mkdir("/cfg"); JsonDocument doc(&psram_alloc); doc["theme"]=theme_idx; doc["font"]=font_sz;
+            JsonArray sarr=doc["saved"].to<JsonArray>();
+            for (auto &sp:saved_books) {
+              JsonObject o=sarr.add<JsonObject>(); o["id"]=sp.id; o["title"]=sp.title; o["src"]=sp.src; o["url"]=sp.url; o["fmt"]=sp.fmt; o["ch"]=sp.ch; o["pg"]=sp.pg; o["pct"]=sp.pct;
+              JsonArray barr=o["bms"].to<JsonArray>();
+              for (auto &b:sp.bms) { JsonObject bo=barr.add<JsonObject>(); bo["ch"]=b.ch; bo["pg"]=b.pg; bo["txt"]=b.snip; }
+            }
+            JsonArray bga=doc["blogs"].to<JsonArray>();
+            for (auto &cb:custom_blogs) { JsonObject o=bga.add<JsonObject>(); o["title"]=cb.title; o["url"]=cb.url; }
+            File fc=LittleFS.open(CFG_PATH,"w"); if (fc) { serializeJson(doc,fc); fc.close(); }
+          }
+
+          void exitToLauncher() {
+            setBacklight(orig_bl); WiFi.disconnect(true); WiFi.mode(WIFI_OFF);
+            fb.fillSprite(COL_BLACK); drawUTF8Center("লঞ্চারে ফিরে যাওয়া হচ্ছে...",160,106,18,COL_GREEN); fb.pushSprite(0,0); delay(400);
+            const esp_partition_t *part=esp_partition_find_first(ESP_PARTITION_TYPE_APP,ESP_PARTITION_SUBTYPE_APP_FACTORY,nullptr);
+            if (part) { esp_ota_set_boot_partition(part); delay(150); }
+            esp_restart();
+          }
+
+          String status_msg=""; unsigned long status_until=0;
+          void setStatus(const String &m, unsigned long ms=2500) { status_msg=m; status_until=millis()+ms; }
+
+          void drawLoadingOverlay(const String &t, const String &sub, int pct=-1) {
+            fb.fillRect(20,64,280,112,COL_BLACK); fb.drawRoundRect(20,64,280,112,8,COL_GREEN);
+            drawUTF8Center(t,160,78,18,COL_GREEN); drawUTF8Center(sub,160,110,16,COL_TXT);
+            if (pct>=0) { fb.drawRect(40,146,240,12,COL_BORDER); fb.fillRect(42,148,(constrain(pct,0,100)*236)/100,8,COL_GREEN); }
+            fb.pushSprite(0,0);
+          }
+
+          // Exact Build 1 proven Wi-Fi connect loop (clean STA, no erase-NVS disconnect)
+          bool ensureWiFi() {
+            if (WiFi.status()==WL_CONNECTED) return true;
+            if (wifi_creds.empty()) { drawLoadingOverlay("Wi-Fi পাওয়া যায়নি","/wifi_config.py খালি",-1); delay(1500); return false; }
+            WiFi.mode(WIFI_STA);
+            String last_s=""; int last_st=0;
+            for (auto &wc:wifi_creds) {
+              last_s=wc.ssid;
+              drawLoadingOverlay("Wi-Fi কানেক্ট হচ্ছে...", wc.ssid, 20);
+              WiFi.begin(wc.ssid.c_str(), wc.pass.c_str());
+              unsigned long st=millis();
+              while (WiFi.status()!=WL_CONNECTED && millis()-st<10000) delay(150);
+              if (WiFi.status()==WL_CONNECTED) { last_input_ms=millis(); return true; }
+              last_st=(int)WiFi.status();
+              WiFi.disconnect();
+              delay(120);
+            }
+            drawLoadingOverlay("Wi-Fi ব্যর্থ (St:" + String(last_st) + ")", last_s, -1); delay(1500); return false;
+          }
+
+          class CapStream : public Stream {
+          public:
+            String &dst; size_t cap, got; int th; unsigned long lui;
+            CapStream(String &d, size_t c, int t):dst(d),cap(c),got(0),th(t),lui(0){}
+            int available() override { return 0; } int read() override { return -1; } int peek() override { return -1; } void flush() override {}
+            size_t write(uint8_t b) override { return write(&b,1); }
+            size_t write(const uint8_t *buf, size_t sz) override {
+              if (got<cap && sz>0) {
+                size_t tk=min(sz,cap-got); dst.concat((const char*)buf,tk); got+=tk;
+                if (millis()-lui>180) {
+                  int p=(th>0)?(int)((got*100)/th):min(92,(int)(15+got/2800));
+                  drawLoadingOverlay("ডাউনলোড হচ্ছে...", String((int)(got/1024))+" KB", p); lui=millis();
+                }
+              }
+              return sz;
+            }
+          };
+
+          bool httpGetString(const String &url, String &out, size_t max_bytes=300000) {
+            if (!ensureWiFi()) return false;
+            WiFiClientSecure client; client.setInsecure(); HTTPClient http;
+            http.setReuse(false); http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+            http.setUserAgent("Mozilla/5.0 (compatible; BanglaReaderOS/1.0)"); http.setTimeout(12000);
+            if (!http.begin(client,url)) return false;
+            http.addHeader("Accept-Encoding","identity"); http.addHeader("Connection","close");
+            int code=http.GET(); if (code<200||code>=400) { http.end(); return false; }
+            int total=http.getSize(); out=""; out.reserve(total>0&&(size_t)total<max_bytes?total+16:65536);
+            CapStream cap(out,max_bytes,total); http.writeToStream(&cap); http.end();
+            last_input_ms=millis(); out.trim(); return out.length()>0;
+          }
+
+          struct FeedSource { const char *title, *tag, *url, *fb_url; };
+          static const FeedSource BN_NEWS[] = {
+            {"সংবাদ খুঁজুন (Search)", "খুঁজুন", "search", ""},
+            {"প্রথম আলো (Prothom Alo)", "প্রথম", "https://www.prothomalo.com/feed/", "https://news.google.com/rss/search?q=site:prothomalo.com&hl=bn&gl=BD&ceid=BD:bn"},
+            {"বিবিসি বাংলা (BBC Bangla)", "BBC", "https://feeds.bbci.co.uk/bengali/rss.xml", "https://news.google.com/rss/search?q=site:bbc.com/bengali&hl=bn&gl=BD&ceid=BD:bn"},
+            {"বাংলা ট্রিবিউন (Bangla Tribune)", "ট্রিবিউন", "https://www.banglatribune.com/feed", "https://news.google.com/rss/search?q=site:banglatribune.com&hl=bn&gl=BD&ceid=BD:bn"},
+            {"জাগোনিউজ২৪ (Jagonews24)", "জাগো", "https://www.jagonews24.com/rss/rss.xml", "https://news.google.com/rss/search?q=site:jagonews24.com&hl=bn&gl=BD&ceid=BD:bn"},
+            {"কালের কণ্ঠ (Kaler Kantho)", "কালের", "https://www.kalerkantho.com/rss.xml", "https://news.google.com/rss/search?q=site:kalerkantho.com&hl=bn&gl=BD&ceid=BD:bn"},
+            {"যুগান্তর (Jugantor)", "যুগান্তর", "https://www.jugantor.com/feed/rss.xml", "https://news.google.com/rss/search?q=site:jugantor.com&hl=bn&gl=BD&ceid=BD:bn"},
+            {"বাংলানিউজ২৪ (Banglanews24)", "বাংলানিউজ", "https://www.banglanews24.com/rss/rss.xml", "https://news.google.com/rss/search?q=site:banglanews24.com&hl=bn&gl=BD&ceid=BD:bn"},
+            {"এবিপি আনন্দ (ABP Ananda)", "ABP", "https://bengali.abplive.com/home/feed", ""},
+            {"বাংলাদেশ শীর্ষ সংবাদ (Google)", "গুগল", "https://news.google.com/rss?hl=bn&gl=BD&ceid=BD:bn", ""}
+          };
+          static const FeedSource BN_BLOGS[] = {
+            {"নতুন বাংলা ব্লগ খুঁজুন", "খুঁজুন", "blog_search", ""},
+            {"কাস্টম RSS যোগ করুন", "+RSS", "add_blog", ""},
+            {"রোর বাংলা (Roar Media)", "ব্লগ", "https://bangla.roar.media/feed/", "https://news.google.com/rss/search?q=site:roar.media/bangla&hl=bn&gl=BD&ceid=BD:bn"},
+            {"টেকটিউনস বাংলা (Techtunes)", "টেক", "https://www.techtunes.io/feed", "https://news.google.com/rss/search?q=site:techtunes.io&hl=bn&gl=BD&ceid=BD:bn"},
+            {"সচলায়তন বাংলা ব্লগ", "সাহিত্য", "https://www.sachalayatan.com/rss.xml", "https://news.google.com/rss/search?q=site:sachalayatan.com&hl=bn&gl=BD&ceid=BD:bn"},
+            {"বিজ্ঞানযাত্রা বাংলা", "বিজ্ঞান", "https://www.bigganjatra.org/feed/", ""},
+            {"উন্মুক্ত বাংলা প্রযুক্তি ও বিজ্ঞান", "টেক", "https://news.google.com/rss/search?q=%E0%A6%AC%E0%A6%BE%E0%A6%82%E0%A6%B2%E0%A6%BE+%E0%A6%AC%E0%A7%8D%E0%A6%B2%E0%A6%97+%E0%A6%AA%E0%A7%8D%E0%A6%B0%E0%A6%AF%E0%A7%81%E0%A6%95%E0%A7%8D%E0%A6%A4%E0%A6%BF&hl=bn&gl=BD&ceid=BD:bn", ""}
+          };
+          static const char* WIKI_TOPICS[] = {"বাংলাদেশ","ওমান","ঢাকা","রবীন্দ্রনাথ ঠাকুর","সৌরজগৎ","কৃত্রিম বুদ্ধিমত্তা","বিজ্ঞান","মহাশূন্য"};
+
+          struct RssItem { String title, tag, date, summary; }; std::vector<RssItem> rss_items; String cur_feed_title;
+          struct LocalBook { String title, path, fmt, tag; }; std::vector<LocalBook> local_books;
+          std::vector<String> wiki_results;
+          struct WifiNet { String ssid, tag; }; std::vector<WifiNet> scanned_nets;
+          struct Chapter { String title, text, href; }; std::vector<Chapter> chapters; std::vector<String> pages;
+          String cur_doc_id, cur_doc_title, cur_doc_sub, cur_doc_fmt, cur_doc_src, cur_doc_url;
+          int ch_idx=0, pg_idx=0; bool epub_open=false; mz_zip_archive epub_zip;
+
+          enum PageState { PG_HOME, PG_SETTINGS, PG_WIFI_SCAN, PG_RSS_LIST, PG_WIKI_RESULTS, PG_READER, PG_READER_MENU, PG_TOC, PG_BOOKMARKS, PG_EXIT_CONFIRM };
+          PageState pg=PG_HOME;
+          int home_tab=0, home_sel=0, set_sel=0, wifi_sel=0, list_sel=0, menu_sel=0, toc_sel=0, bm_sel=0, exit_sel=1;
+          bool hud_vis=true; unsigned long hud_until=0;
+
+          static const char* KB_BN1[40]={"অ","আ","ই","ঈ","উ","ঊ","ঋ","এ","ঐ","ও","ঔ","া","ি","ী","ু","ূ","ৃ","ে","ৈ","ো","ৌ","্","ং","ঃ","ক","খ","গ","ঘ","ঙ","চ","ছ","জ","ঝ","ঞ","ট","ঠ","ড","ঢ","ণ","ত"};
+          static const char* KB_BN2[40]={"থ","দ","ধ","ন","প","ফ","ব","ভ","ম","য","র","ল","শ","ষ","স","হ","ড়","ঢ়","য়","ৎ","ঁ","।","০","১","২","৩","৪","৫","৬","৭","৮","৯","SPC","DEL","BN1","ABC","123","CLR",".","OK"};
+          static const char* KB_EN[40]={"a","b","c","d","e","f","g","h","i","j","k","l","m","n","o","p","q","r","s","t","u","v","w","x","y","z","0","1","2","3","4","5","SPC","DEL","BN1","BN2","123","/",":","OK"};
+          static const char* KB_SYM[40]={"6","7","8","9",".","-","_","/",":","?","&","=","+","@","#","!","A","B","C","D","E","F","G","H","I","J","K","L","M","N","O","P","SPC","DEL","BN1","BN2","ABC","CLR","~","OK"};
+
+          bool readButtonEdge(int pin, bool &prev) { bool now=(digitalRead(pin)==LOW), p=(now&&!prev); prev=now; return p; }
+
+          String askTextKB(const String &title, const String &initial="") {
+            String text=initial; int pk=0, kx=0, ky=0;
+            bool p1=(digitalRead(PIN_B1)==LOW), p2=(digitalRead(PIN_B2)==LOW), p3=(digitalRead(PIN_B3)==LOW);
+            unsigned long lj=0;
+            while (true) {
+              fb.fillSprite(COL_BLACK);
+              drawUTF8(title,8,3,17,COL_GREEN,240,true);
+              drawUTF8Right(pk==0?"BN1":(pk==1?"BN2":(pk==2?"abc":"123")),312,3,17,COL_AMBER);
+              fb.fillRoundRect(6,26,308,28,5,0x18E3); fb.drawRoundRect(6,26,308,28,5,COL_GREEN);
+              drawUTF8(text+"_",12,30,18,COL_TXT,308,false);
+
+              const char** grid=(pk==0)?KB_BN1:(pk==1)?KB_BN2:(pk==2?KB_EN:KB_SYM);
+              for (int r=0;r<5;r++) for (int c=0;c<8;c++) {
+                int idx=r*8+c, bx=6+c*39, by=57+r*32; bool sel=(c==kx&&r==ky);
+                fb.fillRoundRect(bx,by,37,30,4,sel?COL_YELLOW:COL_CARD_BG);
+                fb.drawRoundRect(bx,by,37,30,4,sel?COL_GREEN:COL_CARD_BD);
+                String ks=grid[idx];
+                uint8_t fs=(ks.length()>=3 && !isBengaliCP((uint8_t)ks[0]))?14:21;
+                uint16_t kc=sel?COL_BLACK:((ks=="OK")?COL_GREEN:((ks=="DEL"||ks=="CLR")?COL_AMBER:COL_TXT));
+                drawUTF8Center(ks,bx+18,by+(fs==14?7:3),fs,kc);
+              }
+              drawUTF8Center("Joy:নড়ান  B1:টাইপ  B3:মোড  B2:মুছুন",160,222,14,COL_GRAY);
+              fb.pushSprite(0,0);
+              delay(20);
+              int jx=analogRead(PIN_JOY_X), jy=analogRead(PIN_JOY_Y);
+              if (millis()-lj>155) {
+                if (jx>3000) { ky=(ky+4)%5; lj=millis(); } else if (jx<1000) { ky=(ky+1)%5; lj=millis(); }
+                else if (jy<1000) { kx=(kx+7)%8; lj=millis(); } else if (jy>3000) { kx=(kx+1)%8; lj=millis(); }
+              }
+              if (readButtonEdge(PIN_B3,p3)) pk=(pk+1)%4;
+              if (readButtonEdge(PIN_B2,p2)) {
+                if (!text.length()) return "";
+                int n=text.length(); while (n>0 && ((uint8_t)text[n-1]&0xC0)==0x80) n--; if (n>0) n--; text=text.substring(0,n);
+              }
+              if (readButtonEdge(PIN_B1,p1)) {
+                String k=grid[ky*8+kx];
+                if (k=="OK") return text; else if (k=="SPC") text+=" "; else if (k=="CLR") text="";
+                else if (k=="BN1") pk=0; else if (k=="BN2") pk=1; else if (k=="ABC") pk=2; else if (k=="123") pk=3;
+                else if (k=="DEL") { int n=text.length(); while (n>0 && ((uint8_t)text[n-1]&0xC0)==0x80) n--; if (n>0) n--; text=text.substring(0,n); }
+                else text+=k;
+              }
+            }
+          }
+
+          String xmlTag(const String &blk, const String &tag) {
+            String low=blk; low.toLowerCase(); int s1=low.indexOf("<"+tag); if (s1<0) return "";
+            int gt=blk.indexOf('>',s1); if (gt<0) return "";
+            if (tag=="link") { String sub=blk.substring(s1,gt); int hi=sub.indexOf("href=\""); if (hi>=0) { int he=sub.indexOf('"',hi+6); if (he>hi+6) return sub.substring(hi+6,he); } }
+            int s2=low.indexOf("</"+tag+">",gt+1); if (s2<0) return "";
+            String v=blk.substring(gt+1,s2); v.trim();
+            if (v.startsWith("<![CDATA[")&&v.endsWith("]]>")) { v=v.substring(9,v.length()-3); v.trim(); }
+            return v;
+          }
+
+          void parseRssXml(const String &xml, const String &tfb) {
+            rss_items.clear(); String low=xml; low.toLowerCase();
+            bool atom=(low.indexOf("<entry")>=0 && low.indexOf("<item")<0);
+            String tag=atom?"entry":"item", ot="<"+tag, ct="</"+tag+">";
+            int first=low.indexOf(ot);
+            cur_feed_title=stripHtmlTags(xmlTag(first>0?xml.substring(0,first):xml.substring(0,min(2000,(int)xml.length())),"title"));
+            if (!cur_feed_title.length()) cur_feed_title=tfb;
+            int pos=0;
+            while ((int)rss_items.size()<24) {
+              int s1=low.indexOf(ot,pos); if (s1<0) break;
+              int s2=low.indexOf(ct,s1); if (s2<0) break;
+              String blk=xml.substring(s1,s2+ct.length()); pos=s2+ct.length();
+              RssItem it; it.title=stripHtmlTags(xmlTag(blk,"title"));
+              it.date=stripHtmlTags(xmlTag(blk,"pubdate")); if (!it.date.length()) it.date=stripHtmlTags(xmlTag(blk,"published"));
+              if (it.date.length()>16) it.date=it.date.substring(0,16);
+              it.tag=it.date.length()>=6?it.date.substring(0,6):"RSS";
+              String body=xmlTag(blk,"content:encoded"); if (!body.length()) body=xmlTag(blk,"description"); if (!body.length()) body=xmlTag(blk,"summary");
+              it.summary=stripHtmlTags(body); if (!it.summary.length()) it.summary=it.title;
+              if (it.title.length()) rss_items.push_back(it);
+            }
+          }
+
+          bool isBnChapter(const String &s) {
+            if (!s.length()||s.length()>75) return false; String u=s; u.toUpperCase();
+            return u.startsWith("CHAPTER ")||u.startsWith("PART ")||u.startsWith("BOOK ")||s.startsWith("অধ্যায়")||s.startsWith("অধ্যায়")||s.startsWith("পর্ব")||s.startsWith("পরিচ্ছেদ");
+          }
+
+          void formatTextChapters(const String &raw, bool is_md) {
+            chapters.clear(); String ct="শুরু", cb=""; int pos=0, n=raw.length();
+            while (pos<n) {
+              int nl=raw.indexOf('\n',pos); String ln=(nl<0)?raw.substring(pos):raw.substring(pos,nl);
+              ln.replace("\r",""); ln.trim(); pos=(nl<0)?n:nl+1; if (!ln.length()) continue;
+              if (is_md && ln.startsWith("#")) {
+                String hd=ln; while (hd.startsWith("#")) hd=hd.substring(1); hd.trim();
+                if (ln.startsWith("# ")&&cb.length()>140) { chapters.push_back({ct,cb,""}); ct=hd; cb="[ "+hd+" ]"; }
+                else { if (cb.length()) cb+="\n"; cb+="[ "+hd+" ]"; }
+                continue;
+              }
+              if (isBnChapter(ln) && cb.length()>140) { chapters.push_back({ct,cb,""}); ct=ln; cb="[ "+ln+" ]"; continue; }
+              if (cb.length()) cb+="\n"; cb+=ln;
+            }
+            if (cb.length()||chapters.empty()) chapters.push_back({ct,cb.length()?cb:"খালি ফাইল",""});
+          }
+
+          void paginateScreen(const String &txt, uint8_t px, bool has_title) {
+            pages.clear(); int lh=(int)(px*1.38f), uh=228, nl_pg=max(3,uh/lh), p0_l=max(2,(uh-(has_title?66:42))/lh), mw=304;
+            std::vector<String> vl; int pos=0, n=txt.length();
+            while (pos<n) {
+              int nl=txt.indexOf('\n',pos); String para=(nl<0)?txt.substring(pos):txt.substring(pos,nl); pos=(nl<0)?n:nl+1;
+              para.trim(); if (!para.length()) continue;
+              if (!para.startsWith("[")&&!para.startsWith("*")) para="  "+para;
+              String cl=""; int wp=0, pn=para.length();
+              while (wp<pn) {
+                int sp=para.indexOf(' ',wp); String w=(sp<0)?para.substring(wp):para.substring(wp,sp); wp=(sp<0)?pn:sp+1; if (!w.length()) continue;
+                String cand=cl.length()?(cl+" "+w):w;
+                if (measureUTF8(cand,px)<=mw) cl=cand;
+                else {
+                  if (cl.length()) vl.push_back(cl);
+                  if (measureUTF8(w,px)<=mw) cl=w;
+                  else {
+                    String pt=""; int wi=0, wn=w.length();
+                    while (wi<wn) {
+                      int pwi=wi; uint32_t d; nextUTF8(w.c_str(),wi,wn,d); String chs=w.substring(pwi,wi);
+                      if (measureUTF8(pt+chs+"-",px)>mw && pt.length()) { vl.push_back(pt+"-"); pt=chs; } else pt+=chs;
+                    }
+                    cl=pt;
+                  }
+                }
+              }
+              if (cl.length()) vl.push_back(cl);
+            }
+            if (vl.empty()) vl.push_back("কোনো লেখা নেই");
+            int idx=0, tot=vl.size();
+            while (idx<tot) {
+              int cap=pages.empty()?p0_l:nl_pg; String ps="";
+              for (int k=0;k<cap&&idx<tot;k++,idx++) { if (k>0) ps+='\n'; ps+=vl[idx]; }
+              pages.push_back(ps);
+            }
+            if (pages.empty()) pages.push_back("কোনো লেখা নেই");
+          }
+
+          void closeEpub() { if (epub_open) { mz_zip_reader_end(&epub_zip); epub_open=false; } }
+          String readEpubEntry(const String &nm) {
+            if (!epub_open) return ""; size_t sz=0; void *p=mz_zip_reader_extract_file_to_heap(&epub_zip,nm.c_str(),&sz,0);
+            if (!p) return ""; String r; r.concat((const char*)p,sz); mz_free(p); return r;
+          }
+          static String xmlAttr(const String &tg, const String &at) {
+            String low=tg; low.toLowerCase();
+            for (int q=0;q<2;q++) {
+              String pat=at+(q==0?"=\"":"='"); int i=low.indexOf(pat);
+              if (i>=0) { int vs=i+pat.length(), e=tg.indexOf(q==0?'"':'\'',vs); if (e>vs) return tg.substring(vs,e); }
+            }
+            return "";
+          }
+          bool openEpubFile(const String &vp, const String &fb_t) {
+            closeEpub(); memset(&epub_zip,0,sizeof(epub_zip));
+            if (!mz_zip_reader_init_file(&epub_zip,("/vfs"+vp).c_str(),0)) return false;
+            epub_open=true; String cont=readEpubEntry("META-INF/container.xml"), opf_p="";
+            int rf=cont.indexOf("rootfile"); if (rf>=0) opf_p=xmlAttr(cont.substring(rf),"full-path");
+            if (!opf_p.length()) {
+              int num=(int)mz_zip_reader_get_num_files(&epub_zip);
+              for (int i=0;i<num;i++) { char fn[256]; mz_zip_reader_get_filename(&epub_zip,i,fn,sizeof(fn)); if (String(fn).endsWith(".opf")) { opf_p=fn; break; } }
+            }
+            chapters.clear(); cur_doc_title=fb_t; if (!opf_p.length()) return false;
+            String odir=""; int sl=opf_p.lastIndexOf('/'); if (sl>=0) odir=opf_p.substring(0,sl+1);
+            String opf=readEpubEntry(opf_p), t=stripHtmlTags(xmlTag(opf,"dc:title")); if (t.length()) cur_doc_title=t;
+            struct MI { String id, href; }; std::vector<MI> man; String low=opf; low.toLowerCase(); int pos=0;
+            while (true) {
+              int i1=low.indexOf("<item",pos); if (i1<0) break; int gt=opf.indexOf('>',i1); if (gt<0) break; pos=gt+1;
+              String tg=opf.substring(i1,gt+1), id=xmlAttr(tg,"id"), hr=xmlAttr(tg,"href");
+              if (id.length()&&hr.length()) man.push_back({id,odir+hr});
+            }
+            pos=0;
+            while (true) {
+              int r1=low.indexOf("<itemref",pos); if (r1<0) break; int gt=opf.indexOf('>',r1); if (gt<0) break; pos=gt+1;
+              String ir=xmlAttr(opf.substring(r1,gt+1),"idref");
+              for (auto &m:man) if (m.id==ir) { chapters.push_back({"অধ্যায় "+String((int)chapters.size()+1),"",m.href}); break; }
+            }
+            return !chapters.empty();
+          }
+
+          void scanLocalBooks() {
+            local_books.clear(); File root=LittleFS.open("/books"); if (!root||!root.isDirectory()) return;
+            File f=root.openNextFile();
+            while (f) {
+              String nm=f.name(); int sl=nm.lastIndexOf('/'); if (sl>=0) nm=nm.substring(sl+1);
+              String low=nm; low.toLowerCase();
+              if (low.endsWith(".epub")||low.endsWith(".txt")||low.endsWith(".md")) {
+                String fmt=low.endsWith(".epub")?"EPUB":(low.endsWith(".md")?"MD":"TXT");
+                int kb=max(1,(int)(f.size()/1024)), dot=nm.lastIndexOf('.');
+                local_books.push_back({dot>0?nm.substring(0,dot):nm, "/books/"+nm, fmt, fmt+" "+String(kb)+"K"});
+              }
+              f=root.openNextFile();
+            }
+          }
+
+          SavedProg* findSavedDoc(const String &id) { for (auto &s:saved_books) if (s.id==id) return &s; return nullptr; }
+          int overallBookPct() { int nc=max(1,(int)chapters.size()), np=max(1,(int)pages.size()); return min(100,((ch_idx*100)+(((pg_idx+1)*100)/np))/nc); }
+
+          void saveDocProgress(bool add_bm) {
+            if (!cur_doc_id.length()) return;
+            int pct=overallBookPct(); SavedProg *fnd=findSavedDoc(cur_doc_id); SavedProg e;
+            if (fnd) { e=*fnd; for (int i=0;i<(int)saved_books.size();i++) if (saved_books[i].id==cur_doc_id) { saved_books.erase(saved_books.begin()+i); break; } }
+            else { e.id=cur_doc_id; e.title=cur_doc_title; e.src=cur_doc_src; e.url=cur_doc_url; e.fmt=cur_doc_fmt; }
+            e.ch=ch_idx; e.pg=pg_idx; e.pct=pct;
+            if (add_bm) {
+              bool dup=false; for (auto &b:e.bms) if (b.ch==ch_idx&&b.pg==pg_idx) { dup=true; break; }
+              if (dup) setStatus("আগেই বুকমার্ক করা");
+              else {
+                String sn=pages[pg_idx]; sn.replace("\n"," "); sn.trim(); if (sn.length()>40) sn=sn.substring(0,40);
+                e.bms.insert(e.bms.begin(),{ch_idx,pg_idx,sn}); if (e.bms.size()>12) e.bms.pop_back(); setStatus("বুকমার্ক সেভ হয়েছে!");
+              }
+            }
+            saved_books.insert(saved_books.begin(),e); if (saved_books.size()>15) saved_books.pop_back(); saveCfg();
+          }
+
+          void loadChapter(int ci, int pi=0, bool end=false) {
+            if (chapters.empty()) return; ch_idx=constrain(ci,0,(int)chapters.size()-1);
+            String body=(cur_doc_fmt=="EPUB"&&epub_open)?stripHtmlTags(readEpubEntry(chapters[ch_idx].href)):chapters[ch_idx].text;
+            if (!body.length()) body="এই অধ্যায়ে কোনো লেখা নেই।";
+            paginateScreen(body,(uint8_t)font_sz,true);
+            pg_idx=end?(int)pages.size()-1:constrain(pi,0,(int)pages.size()-1);
+          }
+
+          void splitTwoLines(const String &title, uint8_t px, int w1_max, String &l1, String &l2) {
+            l1=""; l2=""; if (measureUTF8(title,px)<=w1_max) { l1=title; return; }
+            int wp=0, n=title.length();
+            while (wp<n) {
+              int sp=title.indexOf(' ',wp); String w=(sp<0)?title.substring(wp):title.substring(wp,sp); wp=(sp<0)?n:sp+1; if (!w.length()) continue;
+              String cand=l1.length()?(l1+" "+w):w;
+              if (measureUTF8(cand,px)<=w1_max) l1=cand;
+              else {
+                if (!l1.length()) l1=w; else l2=w;
+                if (wp<n) { if (l2.length()) l2+=" "; l2+=title.substring(wp); }
+                break;
+              }
+            }
+          }
+
+          void drawTopBar(const String &title, const String &mtag, const String &rtxt, uint16_t acc, uint16_t bg, uint16_t bd) {
+            fb.fillRect(0,0,320,28,bg); fb.drawFastHLine(0,27,320,bd);
+            String h=(status_msg.length()&&(long)(status_until-millis())>0)?status_msg:title;
+            drawUTF8(h,6,4,16,COL_TXT,140,true);
+            fb.fillRoundRect(144,5,42,18,4,COL_CARD_BG); fb.drawRoundRect(144,5,42,18,4,COL_AMBER);
+            drawUTF8Center(mtag,165,6,13,COL_AMBER);
+            bool wf=(WiFi.status()==WL_CONNECTED);
+            fb.fillRoundRect(190,5,38,18,4,wf?COL_DGREEN:COL_CARD_BG); fb.drawRoundRect(190,5,38,18,4,wf?COL_GREEN:COL_CARD_BD);
+            drawUTF8Center(wf?"NET":"OFF",209,6,13,wf?COL_TXT:COL_GRAY);
+            drawUTF8Right(rtxt,314,4,16,acc);
+          }
+
+          void drawListFrame(const String &ht, const String &mt, const String &rt,
+                             const std::vector<String> &titles, const std::vector<String> &tags,
+                             int cur_idx, bool show_tabs, bool two_line, const String &sub_hdr, const String &foot) {
+            fb.fillSprite(COL_BLACK); drawTopBar(ht,mt,rt,COL_GREEN,COL_BLACK,COL_BORDER); fb.fillRect(0,28,320,3,0x18E3);
+            if (show_tabs) {
+              const char* tn[4]={"নিউজ","উইকি","বই","ব্লগ"};
+              for (int i=0;i<4;i++) {
+                int tx=6+i*78; bool act=(i==home_tab);
+                fb.fillRoundRect(tx,33,74,26,6,act?COL_GREEN:COL_CARD_BG);
+                fb.drawRoundRect(tx,33,74,26,6,act?COL_GREEN:COL_CARD_BD);
+                drawUTF8Center(tn[i],tx+37,37,16,act?COL_BLACK:COL_TXT);
+              }
+            } else {
+              fb.fillRoundRect(6,33,308,26,6,COL_CARD_BG); fb.drawRoundRect(6,33,308,26,6,COL_GREEN);
+              drawUTF8(sub_hdr,14,37,16,COL_GREEN,306,true);
+            }
+            int total=titles.size(); const int VIS=two_line?3:4; int top_i=(cur_idx>=VIS)?cur_idx-VIS+1:0;
+            for (int slot=0;slot<VIS;slot++) {
+              int idx=top_i+slot; if (idx>=total) break; bool sel=(idx==cur_idx);
+              if (two_line) {
+                int ry=63+slot*53;
+                fb.fillRoundRect(6,ry,301,49,7,sel?COL_YELLOW:COL_CARD_BG);
+                fb.drawRoundRect(6,ry,301,49,7,sel?COL_GREEN:COL_CARD_BD);
+                if (tags[idx].length()) {
+                  fb.fillRoundRect(238,ry+5,63,20,4,sel?COL_DGREEN:0x1082); fb.drawRoundRect(238,ry+5,63,20,4,sel?COL_GREEN:COL_CARD_BD);
+                  drawUTF8Center(tags[idx],269,ry+7,13,sel?COL_TXT:COL_GREEN);
+                }
+                String l1,l2; splitTwoLines(titles[idx],15,tags[idx].length()?218:284,l1,l2);
+                uint16_t tc=sel?COL_BLACK:COL_TXT;
+                if (!l2.length()) drawUTF8(l1,14,ry+15,15,tc,232,true);
+                else { drawUTF8(l1,14,ry+5,15,tc,234,false); drawUTF8(l2,14,ry+26,15,tc,298,true); }
+              } else {
+                int ry=63+slot*40;
+                fb.fillRoundRect(6,ry,301,36,7,sel?COL_YELLOW:COL_CARD_BG);
+                fb.drawRoundRect(6,ry,301,36,7,sel?COL_GREEN:COL_CARD_BD);
+                drawUTF8(titles[idx],14,ry+8,17,sel?COL_BLACK:COL_TXT,tags[idx].length()?234:298,true);
+                if (tags[idx].length()) {
+                  fb.fillRoundRect(238,ry+8,63,20,4,sel?COL_DGREEN:0x1082); fb.drawRoundRect(238,ry+8,63,20,4,sel?COL_GREEN:COL_CARD_BD);
+                  drawUTF8Center(tags[idx],269,ry+10,13,sel?COL_TXT:COL_GREEN);
+                }
+              }
+            }
+            fb.fillRoundRect(313,63,3,155,1,0x18E3);
+            if (total>0) { int th=max(24,(155*min(VIS,total))/total), ty=63+(total>1?((155-th)*cur_idx)/(total-1):0); fb.fillRoundRect(313,ty,3,th,1,COL_YELLOW); }
+            fb.fillRect(0,222,320,18,COL_BLACK); drawUTF8Center(foot,160,223,14,COL_GRAY); fb.pushSprite(0,0);
+          }
+
+          void renderScreen() {
+            if (pg==PG_HOME) {
+              std::vector<String> t, tg;
+              if (home_tab==0) for (auto &f:BN_NEWS) { t.push_back(f.title); tg.push_back(f.tag); }
+              else if (home_tab==1) {
+                t.push_back("বাংলা উইকিপিডিয়া সার্চ"); tg.push_back("খুঁজুন");
+                t.push_back("যেকোনো নিবন্ধ (Random)"); tg.push_back("লাইভ");
+                for (auto *top:WIKI_TOPICS) { t.push_back(top); tg.push_back("পড়ুন"); }
+              } else if (home_tab==2) {
+                for (auto &sp:saved_books) { t.push_back(sp.title); tg.push_back(String(sp.pct)+"%"); }
+                for (auto &lb:local_books) { t.push_back(lb.title); tg.push_back(lb.tag); }
+                if (t.empty()) { t.push_back("/books ফোল্ডার খালি"); tg.push_back("তথ্য"); }
+              } else {
+                for (auto &b:BN_BLOGS) { t.push_back(b.title); tg.push_back(b.tag); }
+                for (auto &cb:custom_blogs) { t.push_back(cb.title); tg.push_back("ব্লগ"); }
+              }
+              if (!t.empty()) home_sel%=(int)t.size();
+              drawListFrame("বাংলা রিডার",home_tab==2?"BOOK":"ONLINE","বাংলা",t,tg,home_sel,true,false,"","L/R:ট্যাব  U/D:নড়ান  B1:খুলুন  B3:সেটিংস");
+            } else if (pg==PG_SETTINGS) {
+              std::vector<String> t={"ব্রাইটনেস: "+String(app_bl)+"%","রিডার ফন্ট: "+String(font_sz)+"px","রিডার থিম: "+String(THEMES[theme_idx].name),"Wi-Fi স্ক্যান ও পাসওয়ার্ড","/books ফোল্ডার রিস্ক্যান","মাল্টিবুট লঞ্চারে ফিরুন"};
+              std::vector<String> tg={String(app_bl)+"%",String(font_sz)+"PX",THEMES[theme_idx].name,WiFi.status()==WL_CONNECTED?"ON":"SCAN","BOOK","EXIT"};
+              set_sel%=(int)t.size();
+              drawListFrame("সেটিংস","CFG","MENU",t,tg,set_sel,false,false,"সিস্টেম ও রিডার সেটিংস","U/D:নড়ান  L/R:বদল  B1:চালু  B2:ফিরুন");
+            } else if (pg==PG_WIFI_SCAN) {
+              std::vector<String> t, tg; for (auto &n:scanned_nets) { t.push_back(n.ssid); tg.push_back(n.tag); }
+              if (t.empty()) { t.push_back("কোনো Wi-Fi পাওয়া যায়নি"); tg.push_back(""); } else wifi_sel%=(int)t.size();
+              drawListFrame("Wi-Fi সেটআপ","NET",String((int)scanned_nets.size())+"টি",t,tg,wifi_sel,false,false,"নেটওয়ার্ক সিলেক্ট করুন","U/D:নড়ান  B1:পাসওয়ার্ড  B2:ফিরুন");
+            } else if (pg==PG_RSS_LIST) {
+              std::vector<String> t, tg; for (auto &r:rss_items) { t.push_back(r.title); tg.push_back(r.tag); }
+              if (t.empty()) { t.push_back("কোনো খবর পাওয়া যায়নি"); tg.push_back(""); } else list_sel%=(int)t.size();
+              drawListFrame(cur_feed_title,"RSS",String((int)rss_items.size())+"টি",t,tg,list_sel,false,true,cur_feed_title,"U/D:পছন্দ  B1:পড়ুন  B3:সেটিংস  B2:ফিরুন");
+            } else if (pg==PG_WIKI_RESULTS) {
+              std::vector<String> t, tg; for (auto &w:wiki_results) { t.push_back(w); tg.push_back("উইকি"); }
+              if (t.empty()) { t.push_back("কোনো ফলাফল নেই"); tg.push_back(""); } else list_sel%=(int)t.size();
+              drawListFrame("উইকিপিডিয়া","WIKI",String((int)wiki_results.size())+"টি",t,tg,list_sel,false,false,"ফলাফল তালিকা","U/D:পছন্দ  B1:পড়ুন  B2:ফিরুন");
+            } else if (pg==PG_READER) {
+              const ReaderTheme &th=THEMES[theme_idx]; fb.fillSprite(th.bg); int y=4;
+              if (pg_idx==0) {
+                drawUTF8((ch_idx==0)?cur_doc_title:chapters[ch_idx].title,6,y,22,th.acc,314,true); y+=30;
+                drawUTF8(cur_doc_sub,6,y,14,th.sub,314,true); y+=20;
+                fb.drawFastHLine(6,y,308,th.rule); y+=6;
+              }
+              const String &pt=pages[pg_idx]; int pos=0, n=pt.length(), lh=(int)(font_sz*1.38f);
+              while (pos<n && y+font_sz<=238) {
+                int nl=pt.indexOf('\n',pos); drawUTF8((nl<0)?pt.substring(pos):pt.substring(pos,nl),6,y,(uint8_t)font_sz,th.fg,314,false);
+                y+=lh; if (nl<0) break; pos=nl+1;
+              }
+              if (hud_vis) {
+                int pct=overallBookPct();
+                String r_t=(chapters.size()>1)?("C"+String(ch_idx+1)+" "+String(pct)+"%"):("P"+String(pg_idx+1)+"/"+String((int)pages.size()));
+                drawTopBar(cur_doc_title,cur_doc_fmt,r_t,th.acc,th.bg,th.rule);
+                fb.fillRect(0,28,320,3,th.rule); fb.fillRect(0,28,(pct*320)/100,3,th.acc);
+                fb.fillRect(0,222,320,18,th.bg); drawUTF8Center("Joy:পেজ  B1:মেনু  B3:HUD/থিম  B2:ফিরুন",160,223,14,th.hint);
+              }
+              fb.pushSprite(0,0);
+            } else if (pg==PG_READER_MENU) {
+              SavedProg *sp=findSavedDoc(cur_doc_id); int nbm=sp?(int)sp->bms.size():0;
+              std::vector<String> t={"অধ্যায় (সূচিপত্র)","এখানে বুকমার্ক যোগ করুন","সংরক্ষিত বুকমার্ক","ফন্ট সাইজ: "+String(font_sz)+"px","ব্রাইটনেস: "+String(app_bl)+"%","থিম: "+String(THEMES[theme_idx].name),"মাল্টিবুট লঞ্চারে ফিরুন"};
+              std::vector<String> tg={String((int)chapters.size())+"টি","+BM",String(nbm)+"টি",String(font_sz)+"PX",String(app_bl)+"%",THEMES[theme_idx].name,"EXIT"};
+              menu_sel%=(int)t.size();
+              drawListFrame("রিডার মেনু",cur_doc_fmt,THEMES[theme_idx].name,t,tg,menu_sel,false,false,cur_doc_title,"U/D:নড়ান  L/R:বদল  B1:পছন্দ  B2:পড়া");
+            } else if (pg==PG_TOC) {
+              std::vector<String> t, tg; for (int i=0;i<(int)chapters.size();i++) { t.push_back(chapters[i].title); tg.push_back("CH "+String(i+1)); }
+              toc_sel%=(int)t.size(); drawListFrame("সূচিপত্র","TOC",String((int)chapters.size())+"টি",t,tg,toc_sel,false,false,cur_doc_title,"U/D:অধ্যায়  B1:যান  B2:ফিরুন");
+            } else if (pg==PG_BOOKMARKS) {
+              SavedProg *sp=findSavedDoc(cur_doc_id); std::vector<String> t, tg;
+              if (sp&&!sp->bms.empty()) { for (auto &b:sp->bms) { t.push_back(b.snip); tg.push_back("C"+String(b.ch+1)+"P"+String(b.pg+1)); } bm_sel%=(int)t.size(); }
+              else { t.push_back("কোনো বুকমার্ক নেই"); tg.push_back(""); bm_sel=0; }
+              drawListFrame("বুকমার্ক","BM",String(sp?(int)sp->bms.size():0)+"টি",t,tg,bm_sel,false,false,cur_doc_title,"U/D:পছন্দ  B1:যান  B3:মুছুন  B2:ফিরুন");
+            } else if (pg==PG_EXIT_CONFIRM) {
+              fb.fillSprite(COL_BLACK); fb.drawRoundRect(26,42,268,148,8,COL_GREEN);
+              drawUTF8Center("লঞ্চারে ফিরবেন?",160,56,20,COL_GREEN); drawUTF8Center("Multi-Boot Launcher-এ রিবুট হবে",160,92,16,COL_TXT);
+              fb.fillRoundRect(48,130,94,38,6,exit_sel==0?COL_YELLOW:COL_CARD_BG); drawUTF8Center("হ্যাঁ",95,138,18,exit_sel==0?COL_BLACK:COL_TXT);
+              fb.fillRoundRect(178,130,94,38,6,exit_sel==1?COL_RED:COL_CARD_BG); drawUTF8Center("না",225,138,18,COL_TXT);
+              fb.pushSprite(0,0);
+            }
+          }
+
+          void doWifiScan() {
+            drawLoadingOverlay("Wi-Fi খোঁজা হচ্ছে...","অপেক্ষা করুন",30);
+            WiFi.mode(WIFI_STA); WiFi.disconnect(); delay(120);
+            int n=WiFi.scanNetworks(); scanned_nets.clear();
+            for (int i=0;i<n&&i<16;i++) { String ss=WiFi.SSID(i); if (ss.length()) scanned_nets.push_back({ss,String(WiFi.RSSI(i))+"dB"}); }
+            WiFi.scanDelete(); wifi_sel=0; pg=PG_WIFI_SCAN; renderScreen();
+          }
+
+          void openFeed(const String &t, const String &u1, const String &u2="") {
+            String xml; drawLoadingOverlay("RSS লোড হচ্ছে...",t,15);
+            bool ok=httpGetString(u1,xml,300000);
+            if (ok) { parseRssXml(xml,t); if (rss_items.empty()) ok=false; }
+            if (!ok && u2.length()) { xml=""; drawLoadingOverlay("বিকল্প সোর্স...",t,25); if (httpGetString(u2,xml,300000)) parseRssXml(xml,t); }
+            if (rss_items.empty()) { setStatus("ফিড পাওয়া যায়নি"); renderScreen(); return; }
+            list_sel=0; pg=PG_RSS_LIST; renderScreen();
+          }
+
+          void openWikiArticle(const String &t, bool rnd=false) {
+            String url=rnd?"https://bn.wikipedia.org/w/api.php?action=query&generator=random&grnnamespace=0&grnlimit=1&prop=extracts|description&explaintext=1&exchars=20000&format=json"
+                          :"https://bn.wikipedia.org/w/api.php?action=query&titles="+urlEncode(t)+"&redirects=1&prop=extracts|description&explaintext=1&exchars=20000&format=json";
+            String js; drawLoadingOverlay("উইকিপিডিয়া লোড...",rnd?"যেকোনো নিবন্ধ":t,20);
+            if (!httpGetString(url,js,320000)) { setStatus("লোড ব্যর্থ"); renderScreen(); return; }
+            int jb=js.indexOf('{'); if (jb>0) js=js.substring(jb);
+            JsonDocument doc(&psram_alloc); DeserializationError err=deserializeJson(doc,js);
+            if (err) { setStatus(String("JSON: ")+err.c_str()); renderScreen(); return; }
+            JsonObject po=doc["query"]["pages"].as<JsonObject>(); if (po.isNull()) { setStatus("পাওয়া যায়নি"); renderScreen(); return; }
+            JsonObject p=po.begin()->value().as<JsonObject>(); if (!p["missing"].isNull()) { setStatus("নিবন্ধ নেই"); renderScreen(); return; }
+            closeEpub(); cur_doc_title=p["title"]|t; cur_doc_sub=p["description"]|"বাংলা উইকিপিডিয়া";
+            cur_doc_id=""; cur_doc_fmt="WIKI"; cur_doc_src="wiki";
+            formatTextChapters(p["extract"]|"",false); pg=PG_READER; hud_vis=true; hud_until=millis()+2600;
+            loadChapter(0,0); renderScreen();
+          }
+
+          void searchWiki(const String &q) {
+            String js; drawLoadingOverlay("উইকি খোঁজা হচ্ছে...",q,25);
+            if (!httpGetString("https://bn.wikipedia.org/w/api.php?action=opensearch&search="+urlEncode(q)+"&limit=10&namespace=0&format=json",js,100000)) { setStatus("সার্চ ব্যর্থ"); renderScreen(); return; }
+            int jb=js.indexOf('['); if (jb>0) js=js.substring(jb);
+            JsonDocument doc(&psram_alloc); wiki_results.clear();
+            if (!deserializeJson(doc,js)) for (JsonVariant v:doc[1].as<JsonArray>()) wiki_results.push_back(v.as<String>());
+            list_sel=0; pg=PG_WIKI_RESULTS; renderScreen();
+          }
+
+          void openLocalBook(const String &path, const String &t, const String &fmt, SavedProg *res=nullptr) {
+            drawLoadingOverlay("বই খোলা হচ্ছে...",t,30);
+            cur_doc_id="f:"+path; cur_doc_title=t; cur_doc_sub=fmt+" ই-বুক"; cur_doc_fmt=fmt; cur_doc_src="local"; cur_doc_url=path;
+            if (fmt=="EPUB") { if (!openEpubFile(path,t)) { setStatus("EPUB খোলা যায়নি"); renderScreen(); return; } }
+            else { closeEpub(); File f=LittleFS.open(path,"r"); if (!f) { setStatus("ফাইল নেই"); renderScreen(); return; } String raw=f.readString(); f.close(); formatTextChapters(raw,fmt=="MD"); }
+            SavedProg *sp=res?res:findSavedDoc(cur_doc_id); pg=PG_READER; hud_vis=true; hud_until=millis()+2600;
+            loadChapter(sp?sp->ch:0, sp?sp->pg:0); renderScreen();
+          }
+
+          void setup() {
+            tft.init(); tft.setRotation(6); tft.invertDisplay(false); tft.fillScreen(COL_BLACK);
+            fb.setPsram(true); fb.setColorDepth(16); fb.createSprite(320,240); fb_buf=(uint16_t*)fb.getBuffer();
+            pinMode(PIN_B1,INPUT_PULLUP); pinMode(PIN_B2,INPUT_PULLUP); pinMode(PIN_B3,INPUT_PULLUP);
+            LittleFS.begin(false,"/vfs",10,"vfs"); initTextEngine(); loadSharedConfigs(); scanLocalBooks();
+            last_input_ms=millis(); renderScreen();
+          }
+
+          void loop() {
+            static bool pb1=false, pb2=false, pb3=false; static unsigned long lj=0, b3h=0;
+            int jx=analogRead(PIN_JOY_X), jy=analogRead(PIN_JOY_Y);
+            bool up=jx>3000, dn=jx<1000, lt=jy<1000, rt=jy>3000;
+            bool b1=readButtonEdge(PIN_B1,pb1), b2=readButtonEdge(PIN_B2,pb2);
+            bool b3n=(digitalRead(PIN_B3)==LOW), b3s=false;
+            if (b3n) {
+              if (!b3h) b3h=millis();
+              else if (millis()-b3h>=2000 && pg!=PG_EXIT_CONFIRM) { b3h=0; if (pg==PG_READER) saveDocProgress(false); pg=PG_EXIT_CONFIRM; exit_sel=1; renderScreen(); return; }
+            } else { if (b3h>0 && millis()-b3h<2000) b3s=true; b3h=0; }
+            pb3=b3n;
+            bool jev=false, ju=false, jd=false, jl=false, jr=false;
+            if ((up||dn||lt||rt) && millis()-lj>175) { lj=millis(); jev=true; ju=up; jd=dn; jl=lt; jr=rt; }
+
+            unsigned long now=millis();
+            if (b1||b2||b3s||jev) {
+              last_input_ms=now;
+              if (screen_sleeping) { screen_sleeping=false; setBacklight(app_bl); return; }
+            } else if (!screen_sleeping && now-last_input_ms>=IDLE_OFF_MS) { screen_sleeping=true; setBacklight(0); }
+            if (screen_sleeping) { delay(40); return; }
+
+            if (pg==PG_READER && hud_vis && hud_until>0 && (long)(now-hud_until)>=0) { hud_vis=false; renderScreen(); }
+            if (status_msg.length() && (long)(now-status_until)>=0) { status_msg=""; renderScreen(); }
+
+            if (pg==PG_EXIT_CONFIRM) {
+              if (jl) { exit_sel=0; renderScreen(); } else if (jr) { exit_sel=1; renderScreen(); }
+              else if (b1) { if (exit_sel==0) exitToLauncher(); else { pg=PG_HOME; renderScreen(); } }
+              else if (b2) { pg=PG_HOME; renderScreen(); }
+              delay(18); return;
+            }
+            if (b2) {
+              if (pg==PG_HOME) { pg=PG_EXIT_CONFIRM; exit_sel=1; renderScreen(); }
+              else if (pg==PG_WIFI_SCAN) { pg=PG_SETTINGS; renderScreen(); }
+              else if (pg==PG_SETTINGS||pg==PG_RSS_LIST||pg==PG_WIKI_RESULTS) { pg=PG_HOME; renderScreen(); }
+              else if (pg==PG_TOC||pg==PG_BOOKMARKS) { pg=PG_READER_MENU; renderScreen(); }
+              else if (pg==PG_READER_MENU) { pg=PG_READER; hud_vis=true; hud_until=now+2200; renderScreen(); }
+              else if (pg==PG_READER) { saveDocProgress(false); closeEpub(); pg=(cur_doc_src=="rss")?PG_RSS_LIST:((cur_doc_src=="wiki"&&!wiki_results.empty())?PG_WIKI_RESULTS:PG_HOME); renderScreen(); }
+              delay(18); return;
+            }
+
+            if (pg==PG_HOME) {
+              if (jl) { home_tab=(home_tab+3)%4; home_sel=0; renderScreen(); }
+              else if (jr) { home_tab=(home_tab+1)%4; home_sel=0; renderScreen(); }
+              else if (ju) { home_sel--; if (home_sel<0) home_sel=999; renderScreen(); }
+              else if (jd) { home_sel++; renderScreen(); }
+              else if (b3s) {
+                if (home_tab==3 && home_sel>=(int)(sizeof(BN_BLOGS)/sizeof(BN_BLOGS[0]))) {
+                  int ci=home_sel-(int)(sizeof(BN_BLOGS)/sizeof(BN_BLOGS[0]));
+                  if (ci>=0&&ci<(int)custom_blogs.size()) { custom_blogs.erase(custom_blogs.begin()+ci); saveCfg(); home_sel=max(0,home_sel-1); setStatus("মুছে ফেলা হয়েছে"); renderScreen(); }
+                } else { set_sel=0; pg=PG_SETTINGS; renderScreen(); }
+              } else if (b1) {
+                if (home_tab==0) {
+                  auto &f=BN_NEWS[home_sel];
+                  if (String(f.url)=="search") { String q=askTextKB("সংবাদ খুঁজুন"); if (q.length()) openFeed("খবর: "+q,"https://news.google.com/rss/search?q="+urlEncode(q)+"&hl=bn&gl=BD&ceid=BD:bn"); else renderScreen(); }
+                  else openFeed(f.title,f.url,f.fb_url);
+                } else if (home_tab==1) {
+                  if (home_sel==0) { String q=askTextKB("উইকিপিডিয়া সার্চ"); if (q.length()) searchWiki(q); else renderScreen(); }
+                  else if (home_sel==1) { wiki_results.clear(); openWikiArticle("",true); }
+                  else { wiki_results.clear(); openWikiArticle(WIKI_TOPICS[home_sel-2],false); }
+                } else if (home_tab==2) {
+                  int ns=saved_books.size();
+                  if (home_sel<ns) { SavedProg sp=saved_books[home_sel]; openLocalBook(sp.url,sp.title,sp.fmt,&sp); }
+                  else { int li=home_sel-ns; if (li>=0&&li<(int)local_books.size()) openLocalBook(local_books[li].path,local_books[li].title,local_books[li].fmt); }
+                } else {
+                  int nb=sizeof(BN_BLOGS)/sizeof(BN_BLOGS[0]);
+                  if (home_sel<nb) {
+                    auto &b=BN_BLOGS[home_sel];
+                    if (String(b.url)=="blog_search") { String q=askTextKB("বাংলা ব্লগ খুঁজুন"); if (q.length()) openFeed("ব্লগ: "+q,"https://news.google.com/rss/search?q="+urlEncode(q)+"&hl=bn&gl=BD&ceid=BD:bn"); else renderScreen(); }
+                    else if (String(b.url)=="add_blog") { String u=askTextKB("ব্লগ RSS URL","https://"); if (u.length()>8&&u!="https://") { if (!u.startsWith("http")) u="https://"+u; custom_blogs.push_back({u,u}); saveCfg(); setStatus("ব্লগ যুক্ত হয়েছে!"); } renderScreen(); }
+                    else openFeed(b.title,b.url,b.fb_url);
+                  } else { int ci=home_sel-nb; if (ci>=0&&ci<(int)custom_blogs.size()) openFeed(custom_blogs[ci].title,custom_blogs[ci].url); }
+                }
+              }
+            } else if (pg==PG_SETTINGS) {
+              if (ju) { set_sel=(set_sel+5)%6; renderScreen(); } else if (jd) { set_sel=(set_sel+1)%6; renderScreen(); }
+              else if (jl) {
+                if (set_sel==0) { app_bl=max(MIN_BL,min(MAX_BL,app_bl-5)); setBacklight(app_bl); renderScreen(); }
+                else if (set_sel==1) { font_sz=nextFontSz(font_sz); saveCfg(); renderScreen(); }
+                else if (set_sel==2) { theme_idx=(theme_idx+3)%4; saveCfg(); renderScreen(); }
+              } else if (jr) {
+                if (set_sel==0) { app_bl=min(MAX_BL,max(MIN_BL,app_bl+5)); setBacklight(app_bl); renderScreen(); }
+                else if (set_sel==1) { font_sz=nextFontSz(font_sz); saveCfg(); renderScreen(); }
+                else if (set_sel==2) { theme_idx=(theme_idx+1)%4; saveCfg(); renderScreen(); }
+              } else if (b1) {
+                if (set_sel==0) { int c=constrain(app_bl,MIN_BL,MAX_BL); app_bl=(c>=MAX_BL)?MIN_BL:min(MAX_BL,c+10); setBacklight(app_bl); renderScreen(); }
+                else if (set_sel==1) { font_sz=nextFontSz(font_sz); saveCfg(); renderScreen(); }
+                else if (set_sel==2) { theme_idx=(theme_idx+1)%4; saveCfg(); renderScreen(); }
+                else if (set_sel==3) { doWifiScan(); }
+                else if (set_sel==4) { scanLocalBooks(); setStatus("রিস্ক্যান সম্পন্ন"); pg=PG_HOME; home_tab=2; renderScreen(); }
+                else if (set_sel==5) { pg=PG_EXIT_CONFIRM; exit_sel=1; renderScreen(); }
+              }
+            } else if (pg==PG_WIFI_SCAN && !scanned_nets.empty()) {
+              if (ju) { wifi_sel=(wifi_sel+(int)scanned_nets.size()-1)%(int)scanned_nets.size(); renderScreen(); }
+              else if (jd) { wifi_sel=(wifi_sel+1)%(int)scanned_nets.size(); renderScreen(); }
+              else if (b1) {
+                String ss=scanned_nets[wifi_sel].ssid, pw=askTextKB("Pass: "+ss,"");
+                addWifiCred(ss,pw); saveWifiJson(); WiFi.disconnect(); delay(100);
+                if (ensureWiFi()) { setStatus("Wi-Fi কানেক্ট হয়েছে!"); pg=PG_HOME; } else { setStatus("পাসওয়ার্ড ভুল/ব্যর্থ"); pg=PG_SETTINGS; }
+                renderScreen();
+              }
+            } else if (pg==PG_RSS_LIST) {
+              if (b3s) { set_sel=0; pg=PG_SETTINGS; renderScreen(); }
+              else if (!rss_items.empty()) {
+                if (ju) { list_sel=(list_sel+(int)rss_items.size()-1)%(int)rss_items.size(); renderScreen(); }
+                else if (jd) { list_sel=(list_sel+1)%(int)rss_items.size(); renderScreen(); }
+                else if (b1) {
+                  auto &it=rss_items[list_sel]; closeEpub(); cur_doc_id=""; cur_doc_title=it.title;
+                  cur_doc_sub=cur_feed_title+(it.date.length()?("  "+it.date):""); cur_doc_fmt="RSS"; cur_doc_src="rss";
+                  chapters.clear(); chapters.push_back({it.title,it.summary,""});
+                  pg=PG_READER; hud_vis=true; hud_until=now+2400; loadChapter(0,0); renderScreen();
+                }
+              }
+            } else if (pg==PG_WIKI_RESULTS && !wiki_results.empty()) {
+              if (ju) { list_sel=(list_sel+(int)wiki_results.size()-1)%(int)wiki_results.size(); renderScreen(); }
+              else if (jd) { list_sel=(list_sel+1)%(int)wiki_results.size(); renderScreen(); }
+              else if (b1) openWikiArticle(wiki_results[list_sel],false);
+            } else if (pg==PG_READER) {
+              if (ju||jl) {
+                if (hud_vis) hud_vis=false;
+                if (pg_idx>0) { pg_idx--; renderScreen(); }
+                else if (ch_idx>0) { loadChapter(ch_idx-1,0,true); renderScreen(); }
+                else if (cur_doc_src=="rss" && list_sel>0) {
+                  list_sel--; auto &it=rss_items[list_sel]; cur_doc_title=it.title; cur_doc_sub=cur_feed_title+(it.date.length()?("  "+it.date):"");
+                  chapters[0].text=it.summary; loadChapter(0,0); renderScreen();
+                }
+              } else if (jd||jr) {
+                if (hud_vis) hud_vis=false;
+                if (pg_idx<(int)pages.size()-1) { pg_idx++; renderScreen(); }
+                else if (ch_idx<(int)chapters.size()-1) { loadChapter(ch_idx+1,0,false); renderScreen(); }
+                else if (cur_doc_src=="rss" && list_sel<(int)rss_items.size()-1) {
+                  list_sel++; auto &it=rss_items[list_sel]; cur_doc_title=it.title; cur_doc_sub=cur_feed_title+(it.date.length()?("  "+it.date):"");
+                  chapters[0].text=it.summary; loadChapter(0,0); renderScreen();
+                }
+              } else if (b1) { pg=PG_READER_MENU; menu_sel=0; renderScreen(); }
+              else if (b3s) { if (!hud_vis) { hud_vis=true; hud_until=now+3000; renderScreen(); } else { theme_idx=(theme_idx+1)%4; saveCfg(); hud_until=now+3000; renderScreen(); } }
+            } else if (pg==PG_READER_MENU) {
+              if (ju) { menu_sel=(menu_sel+6)%7; renderScreen(); } else if (jd) { menu_sel=(menu_sel+1)%7; renderScreen(); }
+              else if (jl) {
+                if (menu_sel==3) { font_sz=nextFontSz(font_sz); int op=pg_idx, on=max(1,(int)pages.size()); loadChapter(ch_idx,0); pg_idx=min((int)pages.size()-1,(op*(int)pages.size())/on); saveCfg(); renderScreen(); }
+                else if (menu_sel==4) { app_bl=max(MIN_BL,min(MAX_BL,app_bl-5)); setBacklight(app_bl); renderScreen(); }
+                else if (menu_sel==5) { theme_idx=(theme_idx+3)%4; saveCfg(); renderScreen(); }
+              } else if (jr) {
+                if (menu_sel==3) { font_sz=nextFontSz(font_sz); int op=pg_idx, on=max(1,(int)pages.size()); loadChapter(ch_idx,0); pg_idx=min((int)pages.size()-1,(op*(int)pages.size())/on); saveCfg(); renderScreen(); }
+                else if (menu_sel==4) { app_bl=min(MAX_BL,max(MIN_BL,app_bl+5)); setBacklight(app_bl); renderScreen(); }
+                else if (menu_sel==5) { theme_idx=(theme_idx+1)%4; saveCfg(); renderScreen(); }
+              } else if (b1) {
+                if (menu_sel==0) { toc_sel=ch_idx; pg=PG_TOC; renderScreen(); }
+                else if (menu_sel==1) { saveDocProgress(true); renderScreen(); }
+                else if (menu_sel==2) { bm_sel=0; pg=PG_BOOKMARKS; renderScreen(); }
+                else if (menu_sel==3) { font_sz=nextFontSz(font_sz); int op=pg_idx, on=max(1,(int)pages.size()); loadChapter(ch_idx,0); pg_idx=min((int)pages.size()-1,(op*(int)pages.size())/on); saveCfg(); renderScreen(); }
+                else if (menu_sel==4) { int c=constrain(app_bl,MIN_BL,MAX_BL); app_bl=(c>=MAX_BL)?MIN_BL:min(MAX_BL,c+10); setBacklight(app_bl); renderScreen(); }
+                else if (menu_sel==5) { theme_idx=(theme_idx+1)%4; saveCfg(); renderScreen(); }
+                else if (menu_sel==6) { saveDocProgress(false); pg=PG_EXIT_CONFIRM; exit_sel=1; renderScreen(); }
+              }
+            } else if (pg==PG_TOC && !chapters.empty()) {
+              if (ju) { toc_sel=(toc_sel+(int)chapters.size()-1)%(int)chapters.size(); renderScreen(); }
+              else if (jd) { toc_sel=(toc_sel+1)%(int)chapters.size(); renderScreen(); }
+              else if (b1) { pg=PG_READER; hud_vis=false; loadChapter(toc_sel,0); renderScreen(); }
+            } else if (pg==PG_BOOKMARKS) {
+              SavedProg *sp=findSavedDoc(cur_doc_id);
+              if (sp && !sp->bms.empty()) {
+                if (ju) { bm_sel=(bm_sel+(int)sp->bms.size()-1)%(int)sp->bms.size(); renderScreen(); }
+                else if (jd) { bm_sel=(bm_sel+1)%(int)sp->bms.size(); renderScreen(); }
+                else if (b1) { int c=sp->bms[bm_sel].ch, p=sp->bms[bm_sel].pg; pg=PG_READER; hud_vis=true; hud_until=now+2200; loadChapter(c,p); renderScreen(); }
+                else if (b3s) { sp->bms.erase(sp->bms.begin()+bm_sel); saveCfg(); bm_sel=max(0,bm_sel-1); setStatus("বুকমার্ক মুছে ফেলা হয়েছে"); renderScreen(); }
+              }
+            }
+            delay(18);
+          }
+          EOF
+
+      - name: Build Bangla Reader OS (.bin, Max 5MB for ota_0)
+        run: |
+          cd bn_os
+          set -o pipefail
+          MAX_SIZE=5242880
+          if ! pio run -e esp32-s3-bangla 2>&1 | tee build.log; then
+            echo "================ EXACT BUILD ERRORS ================"
+            grep -E -i -C 2 "error:|fatal error:|undefined reference|dangerous relocation|FAILED" build.log | tail -n 80 || tail -n 60 build.log
+            echo "===================================================="
+            exit 1
+          fi
+          BIN_PATH=".pio/build/esp32-s3-bangla/firmware.bin"
+          BIN_SIZE=$(stat -c%s "$BIN_PATH")
+          echo "Built firmware.bin size: $BIN_SIZE bytes (Max: $MAX_SIZE)"
+          if [ "$BIN_SIZE" -gt "$MAX_SIZE" ]; then
+            echo "ERROR: firmware.bin exceeds 5MB ota_0 partition limit!"
+            exit 1
+          fi
+          ls -lh "$BIN_PATH"
+
+      - name: Upload Bangla Reader OS (.bin)
+        uses: actions/upload-artifact@v4
+        with:
+          name: Bangla-Reader-OS-ota0
+          path: bn_os/.pio/build/esp32-s3-bangla/firmware.bin
+
+      - name: Upload Build Log on Failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bangla-build-log
+          path: bn_os/build.log
