@@ -1,0 +1,2094 @@
+name: Build Bangla Reader OS (ESP32-S3 GuestOS)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python & PlatformIO
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Tools & Fonts
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y git unzip curl fonts-noto-core
+          pip3 install --upgrade platformio
+
+      - name: Prepare Bangla OS Project, HarfBuzz, Miniz & Fonts
+        run: |
+          mkdir -p bn_os/src bn_os/include bn_os/lib/harfbuzz bn_os/lib/miniz
+
+          # Shared 16MB Partition Table (ota_0 = 5MB max, vfs = 8.88MB LittleFS)
+          cat << 'EOF' > bn_os/partitions.csv
+          # Name,   Type, SubType, Offset,   Size,     Flags
+          nvs,      data, nvs,     0x9000,   0x6000,
+          otadata,  data, ota,     0xf000,   0x2000,
+          app0,     app,  factory, 0x20000,  0x200000,
+          app1,     app,  ota_0,   0x220000, 0x500000,
+          vfs,      data, fat,     0x720000, 0x8e0000,
+          EOF
+
+          # HarfBuzz (HB_TINY + Xtensa literal-range fix)
+          git clone --depth 1 https://github.com/harfbuzz/harfbuzz.git hb_tmp
+          cp -r hb_tmp/src bn_os/lib/harfbuzz/src
+          rm -rf hb_tmp
+          cat << 'EOF' > bn_os/lib/harfbuzz/library.json
+          {
+            "name": "harfbuzz",
+            "version": "1.0.0",
+            "build": {
+              "includeDir": "src",
+              "srcDir": "src",
+              "srcFilter": ["+<harfbuzz.cc>"],
+              "flags": [
+                "-DHB_TINY",
+                "-DHB_NO_MT",
+                "-DHB_NO_FEATURES_H",
+                "-mtext-section-literals",
+                "-mlongcalls",
+                "-Os"
+              ]
+            }
+          }
+          EOF
+
+          # Miniz 3.0.2 (EPUB ZIP Reader - namespace isolated from LovyanGFX lgfx_miniz)
+          curl -sSfL "https://github.com/richgel999/miniz/releases/download/3.0.2/miniz-3.0.2.zip" -o miniz.zip
+          unzip -q miniz.zip miniz.h miniz.c -d bn_os/lib/miniz/
+          rm -f miniz.zip
+          python3 - << 'PYEOF'
+          import re
+          for fn in ("bn_os/lib/miniz/miniz.h", "bn_os/lib/miniz/miniz.c"):
+              with open(fn, "r", encoding="utf-8", errors="ignore") as f:
+                  s = f.read()
+              s = re.sub(r'\b(tdefl_|tinfl_)', r'ep_\1', s)
+              with open(fn, "w", encoding="utf-8") as f:
+                  f.write(s)
+          PYEOF
+          cat << 'EOF' > bn_os/lib/miniz/library.json
+          {
+            "name": "miniz",
+            "version": "3.0.2",
+            "build": {
+              "flags": [
+                "-DMINIZ_NO_DEFLATE_APIS",
+                "-DMINIZ_NO_ARCHIVE_WRITING_APIS",
+                "-DMINIZ_NO_ZLIB_COMPATIBLE_NAMES",
+                "-Os"
+              ]
+            }
+          }
+          EOF
+
+          # stb_truetype.h
+          curl -sSfL "https://raw.githubusercontent.com/nothings/stb/master/stb_truetype.h" -o bn_os/include/stb_truetype.h
+
+          # Embed Bangla & English TTF Fonts (include/fonts_data.h)
+          python3 - << 'PYEOF'
+          import os, urllib.request
+
+          bn_candidates = [
+              "/usr/share/fonts/truetype/noto/NotoSansBengali-Regular.ttf",
+              "/usr/share/fonts/truetype/noto/NotoSansBengaliUI-Regular.ttf",
+          ]
+          en_candidates = [
+              "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+              "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+          ]
+
+          def get_font(cands, fallback_url, out_path):
+              for p in cands:
+                  if os.path.exists(p):
+                      with open(p, "rb") as f:
+                          return f.read()
+              urllib.request.urlretrieve(fallback_url, out_path)
+              with open(out_path, "rb") as f:
+                  return f.read()
+
+          bn_bytes = get_font(
+              bn_candidates,
+              "https://cdn.flexmonster.com/fonts/NotoSansBengali-Regular.ttf",
+              "bn_tmp.ttf"
+          )
+          en_bytes = get_font(
+              en_candidates,
+              "https://github.com/google/fonts/raw/main/apache/roboto/static/Roboto-Regular.ttf",
+              "en_tmp.ttf"
+          )
+
+          def to_c_arr(name, data):
+              out = [f"const unsigned int {name}_len = {len(data)};\nconst unsigned char {name}[] = {{\n"]
+              for i in range(0, len(data), 16):
+                  chunk = ",".join(f"0x{b:02x}" for b in data[i:i+16])
+                  out.append("  " + chunk + ",\n")
+              out.append("};\n")
+              return "".join(out)
+
+          with open("bn_os/include/fonts_data.h", "w") as f:
+              f.write("#pragma once\n")
+              f.write(to_c_arr("font_bn_ttf", bn_bytes))
+              f.write(to_c_arr("font_en_ttf", en_bytes))
+          print(f"Embedded fonts: BN={len(bn_bytes)} bytes, EN={len(en_bytes)} bytes")
+          PYEOF
+
+          # PlatformIO Configuration
+          cat << 'EOF' > bn_os/platformio.ini
+          [env:esp32-s3-bangla]
+          platform = espressif32
+          board = esp32-s3-devkitc-1
+          framework = arduino
+          board_build.flash_mode = qio
+          board_build.f_flash = 80000000L
+          board_upload.flash_size = 16MB
+          board_build.arduino.memory_type = qio_opi
+          board_build.partitions = partitions.csv
+          board_build.filesystem = littlefs
+          build_unflags =
+              -std=gnu++11
+          build_flags =
+              -std=gnu++17
+              -Os
+              -mtext-section-literals
+              -mlongcalls
+              -ffunction-sections
+              -fdata-sections
+              -Wl,--gc-sections
+              -DBOARD_HAS_PSRAM
+              -mfix-esp32-psram-cache-issue
+              -DCORE_DEBUG_LEVEL=0
+              -DHB_TINY
+              -DHB_NO_MT
+              -DHB_NO_FEATURES_H
+              -DMINIZ_NO_DEFLATE_APIS
+              -DMINIZ_NO_ARCHIVE_WRITING_APIS
+              -DMINIZ_NO_ZLIB_COMPATIBLE_NAMES
+          lib_deps =
+              lovyan03/LovyanGFX @ ^1.1.16
+              bblanchon/ArduinoJson @ ^7.2.0
+          EOF
+
+          # Main C++ Source
+          cat << 'EOF' > bn_os/src/main.cpp
+          #define LGFX_USE_V1
+          #define STB_TRUETYPE_IMPLEMENTATION
+          #define STBTT_malloc(x, u) ((void)(u), psramFound() ? ps_malloc(x) : malloc(x))
+          #define STBTT_free(x, u)   ((void)(u), free(x))
+
+          #include <LovyanGFX.hpp>
+          #include <Arduino.h>
+          #include <WiFi.h>
+          #include <WiFiClientSecure.h>
+          #include <HTTPClient.h>
+          #include <FS.h>
+          #include <LittleFS.h>
+          #include <ArduinoJson.h>
+          #include <esp_ota_ops.h>
+          #include <esp_partition.h>
+          #include <vector>
+          #include <math.h>
+
+          #include <hb.h>
+          #include "stb_truetype.h"
+          #include "miniz.h"
+          #include "fonts_data.h"
+
+          // ===================================================================
+          // === READER THEMES (EDIT HERE) =====================================
+          // Format: {Name, BG, Text, Sub, Accent, Rule, Hint}
+          // ===================================================================
+          struct ReaderTheme {
+              const char* name;
+              uint16_t bg, fg, sub, acc, rule, hint;
+          };
+          static const ReaderTheme THEMES[4] = {
+              { "OLED",    0x0000, 0xF79E, 0x9CF3, 0x07EC, 0x2104, 0x8410 },
+              { "AMBER",   0x0000, 0xFD6E, 0xC3C9, 0xFB45, 0x3902, 0x9AE7 },
+              { "CRIMSON", 0x0000, 0xFBCD, 0xB247, 0xF9E6, 0x38A2, 0x8A07 },
+              { "GREEN",   0x0000, 0x7FB5, 0x44CD, 0x07EC, 0x1184, 0x3BE9 }
+          };
+          static const uint16_t COL_BLACK  = 0x0000;
+          static const uint16_t COL_BORDER = 0x2104;
+          static const uint16_t COL_YELLOW = 0xFFE0;
+          static const uint16_t COL_GREEN  = 0x07EC;
+          static const uint16_t COL_DGREEN = 0x0345;
+          static const uint16_t COL_AMBER  = 0xFCE0;
+          static const uint16_t COL_RED    = 0xF800;
+          static const uint16_t COL_WHITE  = 0xFFFF;
+          static const uint16_t COL_GRAY   = 0x8410;
+
+          // --- LovyanGFX ILI9341 (320x240, SPI2, Verified Pins) ---
+          class LGFX : public lgfx::LGFX_Device {
+              lgfx::Panel_ILI9341 _panel;
+              lgfx::Bus_SPI       _bus;
+              lgfx::Light_PWM     _light;
+          public:
+              LGFX() {
+                  {
+                      auto cfg = _bus.config();
+                      cfg.spi_host = SPI2_HOST;
+                      cfg.spi_mode = 0;
+                      cfg.freq_write = 40000000;
+                      cfg.pin_sclk = 12;
+                      cfg.pin_mosi = 11;
+                      cfg.pin_miso = 13;
+                      cfg.pin_dc   = 8;
+                      _bus.config(cfg);
+                      _panel.setBus(&_bus);
+                  }
+                  {
+                      auto cfg = _panel.config();
+                      cfg.pin_cs   = 10;
+                      cfg.pin_rst  = 9;
+                      cfg.memory_width  = 320;
+                      cfg.memory_height = 240;
+                      cfg.panel_width   = 320;
+                      cfg.panel_height  = 240;
+                      cfg.offset_rotation = 0;
+                      cfg.rgb_order = true;
+                      cfg.invert = false;
+                      _panel.config(cfg);
+                  }
+                  {
+                      auto cfg = _light.config();
+                      cfg.pin_bl = 7;
+                      _light.config(cfg);
+                      _panel.setLight(&_light);
+                  }
+                  setPanel(&_panel);
+              }
+          };
+
+          LGFX tft;
+          LGFX_Sprite fb(&tft);
+          uint16_t *fb_buf = nullptr;
+
+          #define PIN_JOY_X 1
+          #define PIN_JOY_Y 2
+          #define PIN_B1    5
+          #define PIN_B2    6
+          #define PIN_B3    40
+
+          #define CFG_PATH "/cfg/bangla_os.json"
+          #define MIN_BL 5
+          #define MAX_BL 65
+          #define IDLE_OFF_MS 120000UL
+
+          // ===================================================================
+          // === HARFBUZZ + STB_TRUETYPE BANGLA/LATIN TEXT ENGINE ==============
+          // ===================================================================
+          struct CachedGlyph {
+              uint32_t key;
+              int16_t w, h, x0, y0;
+              uint8_t *alpha;
+          };
+          #define GLYPH_CACHE_SZ 768
+          static CachedGlyph g_cache[GLYPH_CACHE_SZ];
+          static int g_cache_next = 0;
+
+          static hb_blob_t *hb_bn_blob = nullptr, *hb_en_blob = nullptr;
+          static hb_face_t *hb_bn_face = nullptr, *hb_en_face = nullptr;
+          static hb_font_t *hb_bn_font = nullptr, *hb_en_font = nullptr;
+          static hb_buffer_t *g_hb_buf = nullptr;
+          static stbtt_fontinfo stb_bn, stb_en;
+
+          void initTextEngine() {
+              memset(g_cache, 0, sizeof(g_cache));
+              stbtt_InitFont(&stb_bn, font_bn_ttf, 0);
+              stbtt_InitFont(&stb_en, font_en_ttf, 0);
+
+              hb_bn_blob = hb_blob_create((const char*)font_bn_ttf, font_bn_ttf_len, HB_MEMORY_MODE_READONLY, nullptr, nullptr);
+              hb_bn_face = hb_face_create(hb_bn_blob, 0);
+              hb_bn_font = hb_font_create(hb_bn_face);
+
+              hb_en_blob = hb_blob_create((const char*)font_en_ttf, font_en_ttf_len, HB_MEMORY_MODE_READONLY, nullptr, nullptr);
+              hb_en_face = hb_face_create(hb_en_blob, 0);
+              hb_en_font = hb_font_create(hb_en_face);
+
+              g_hb_buf = hb_buffer_create();
+          }
+
+          static CachedGlyph* getGlyphBitmap(uint8_t fid, uint8_t px, uint32_t gid) {
+              uint32_t key = ((uint32_t)fid << 24) | ((uint32_t)px << 16) | (gid & 0xFFFF);
+              for (int i = 0; i < GLYPH_CACHE_SZ; i++) {
+                  if (g_cache[i].key == key && g_cache[i].alpha != nullptr) return &g_cache[i];
+              }
+              CachedGlyph &slot = g_cache[g_cache_next];
+              g_cache_next = (g_cache_next + 1) % GLYPH_CACHE_SZ;
+              if (slot.alpha) { free(slot.alpha); slot.alpha = nullptr; }
+
+              stbtt_fontinfo *info = (fid == 0) ? &stb_bn : &stb_en;
+              float scale = stbtt_ScaleForPixelHeight(info, (float)px);
+              int x0, y0, x1, y1;
+              stbtt_GetGlyphBitmapBox(info, gid, scale, scale, &x0, &y0, &x1, &y1);
+              int w = x1 - x0;
+              int h = y1 - y0;
+              slot.key = key;
+              slot.x0 = (int16_t)x0;
+              slot.y0 = (int16_t)y0;
+              slot.w = (int16_t)w;
+              slot.h = (int16_t)h;
+              if (w > 0 && h > 0 && w <= 64 && h <= 64) {
+                  slot.alpha = (uint8_t*)(psramFound() ? ps_malloc(w * h) : malloc(w * h));
+                  if (slot.alpha) {
+                      memset(slot.alpha, 0, w * h);
+                      stbtt_MakeGlyphBitmap(info, slot.alpha, w, h, w, scale, scale, gid);
+                  }
+              }
+              return &slot;
+          }
+
+          static inline bool isBengaliCP(uint32_t cp) {
+              return (cp >= 0x0980 && cp <= 0x09FF) || cp == 0x200C || cp == 0x200D;
+          }
+
+          static int nextUTF8(const char *s, int &idx, int len, uint32_t &cp) {
+              if (idx >= len) return 0;
+              uint8_t c = (uint8_t)s[idx];
+              if (c < 0x80) { cp = c; idx += 1; return 1; }
+              if ((c & 0xE0) == 0xC0 && idx + 1 < len) {
+                  cp = ((c & 0x1F) << 6) | ((uint8_t)s[idx + 1] & 0x3F);
+                  idx += 2; return 1;
+              }
+              if ((c & 0xF0) == 0xE0 && idx + 2 < len) {
+                  cp = ((c & 0x0F) << 12) | (((uint8_t)s[idx + 1] & 0x3F) << 6) | ((uint8_t)s[idx + 2] & 0x3F);
+                  idx += 3; return 1;
+              }
+              if ((c & 0xF8) == 0xF0 && idx + 3 < len) {
+                  cp = ((c & 0x07) << 18) | (((uint8_t)s[idx + 1] & 0x3F) << 12) | (((uint8_t)s[idx + 2] & 0x3F) << 6) | ((uint8_t)s[idx + 3] & 0x3F);
+                  idx += 4; return 1;
+              }
+              cp = '?'; idx += 1; return 1;
+          }
+
+          struct TextRun {
+              int start, length;
+              uint8_t fid;
+          };
+
+          static void itemizeUTF8(const char *s, int len, std::vector<TextRun> &runs) {
+              runs.clear();
+              int i = 0;
+              uint8_t cur_f = 1;
+              int r_start = 0;
+              bool has_run = false;
+              while (i < len) {
+                  int prev_i = i;
+                  uint32_t cp = 0;
+                  nextUTF8(s, i, len, cp);
+                  bool is_bn = isBengaliCP(cp);
+                  bool is_neutral = (cp == ' ' || cp == '\t' || cp == ',' || cp == '.' || cp == ':' || cp == '-' || cp == '!' || cp == '?');
+                  uint8_t target_f = is_bn ? 0 : (is_neutral && has_run ? cur_f : 1);
+                  if (!has_run) {
+                      cur_f = target_f;
+                      r_start = prev_i;
+                      has_run = true;
+                  } else if (target_f != cur_f) {
+                      runs.push_back({r_start, prev_i - r_start, cur_f});
+                      cur_f = target_f;
+                      r_start = prev_i;
+                  }
+              }
+              if (has_run && len > r_start) {
+                  runs.push_back({r_start, len - r_start, cur_f});
+              }
+          }
+
+          static inline void blendPixel565(int x, int y, uint8_t a, uint8_t fr, uint8_t fg, uint8_t fb_c) {
+              if ((unsigned)x >= 320 || (unsigned)y >= 240 || a < 12) return;
+              uint16_t *p = &fb_buf[y * 320 + x];
+              if (a >= 244) {
+                  uint16_t c = ((fr & 0xF8) << 8) | ((fg & 0xFC) << 3) | (fb_c >> 3);
+                  *p = __builtin_bswap16(c);
+                  return;
+              }
+              uint16_t raw = __builtin_bswap16(*p);
+              uint8_t br = (raw >> 8) & 0xF8;
+              uint8_t bg = (raw >> 3) & 0xFC;
+              uint8_t bb = (raw << 3) & 0xF8;
+              uint16_t inv = 255 - a;
+              uint8_t r = (uint8_t)((fr * a + br * inv) >> 8);
+              uint8_t g = (uint8_t)((fg * a + bg * inv) >> 8);
+              uint8_t b = (uint8_t)((fb_c * a + bb * inv) >> 8);
+              uint16_t out = ((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3);
+              *p = __builtin_bswap16(out);
+          }
+
+          int measureUTF8(const String &str, uint8_t px) {
+              int len = str.length();
+              if (len == 0) return 0;
+              const char *s = str.c_str();
+              std::vector<TextRun> runs;
+              itemizeUTF8(s, len, runs);
+              float total_w = 0.0f;
+              for (auto &run : runs) {
+                  hb_buffer_clear_contents(g_hb_buf);
+                  hb_buffer_add_utf8(g_hb_buf, s + run.start, run.length, 0, run.length);
+                  hb_buffer_set_direction(g_hb_buf, HB_DIRECTION_LTR);
+                  hb_buffer_set_script(g_hb_buf, run.fid == 0 ? HB_SCRIPT_BENGALI : HB_SCRIPT_LATIN);
+                  hb_buffer_set_language(g_hb_buf, hb_language_from_string(run.fid == 0 ? "bn" : "en", -1));
+                  hb_font_t *hf = (run.fid == 0) ? hb_bn_font : hb_en_font;
+                  hb_shape(hf, g_hb_buf, nullptr, 0);
+                  unsigned int count = 0;
+                  hb_glyph_position_t *pos = hb_buffer_get_glyph_positions(g_hb_buf, &count);
+                  float sc = stbtt_ScaleForPixelHeight(run.fid == 0 ? &stb_bn : &stb_en, (float)px);
+                  for (unsigned int i = 0; i < count; i++) {
+                      total_w += pos[i].x_advance * sc;
+                  }
+              }
+              return (int)ceilf(total_w);
+          }
+
+          int drawUTF8(const String &str, int x, int y_top, uint8_t px, uint16_t col565, int max_x = 316, bool ellipsis = false) {
+              int len = str.length();
+              if (len == 0) return 0;
+              uint8_t fr = (col565 >> 8) & 0xF8; fr |= (fr >> 5);
+              uint8_t fg = (col565 >> 3) & 0xFC; fg |= (fg >> 6);
+              uint8_t fb_c = (col565 << 3) & 0xF8; fb_c |= (fb_c >> 5);
+
+              const char *s = str.c_str();
+              std::vector<TextRun> runs;
+              itemizeUTF8(s, len, runs);
+
+              float pen_x = (float)x;
+              float base_y = (float)y_top + (float)px * 0.80f;
+
+              for (auto &run : runs) {
+                  hb_buffer_clear_contents(g_hb_buf);
+                  hb_buffer_add_utf8(g_hb_buf, s + run.start, run.length, 0, run.length);
+                  hb_buffer_set_direction(g_hb_buf, HB_DIRECTION_LTR);
+                  hb_buffer_set_script(g_hb_buf, run.fid == 0 ? HB_SCRIPT_BENGALI : HB_SCRIPT_LATIN);
+                  hb_buffer_set_language(g_hb_buf, hb_language_from_string(run.fid == 0 ? "bn" : "en", -1));
+                  hb_font_t *hf = (run.fid == 0) ? hb_bn_font : hb_en_font;
+                  hb_shape(hf, g_hb_buf, nullptr, 0);
+
+                  unsigned int count = 0;
+                  hb_glyph_info_t *info = hb_buffer_get_glyph_infos(g_hb_buf, &count);
+                  hb_glyph_position_t *pos = hb_buffer_get_glyph_positions(g_hb_buf, &count);
+                  float sc = stbtt_ScaleForPixelHeight(run.fid == 0 ? &stb_bn : &stb_en, (float)px);
+
+                  for (unsigned int i = 0; i < count; i++) {
+                      float adv = pos[i].x_advance * sc;
+                      if (ellipsis && pen_x + adv > max_x - 8) {
+                          drawUTF8("..", (int)pen_x, y_top, px, col565, 320, false);
+                          return (int)pen_x;
+                      }
+                      if (pen_x > max_x) break;
+                      CachedGlyph *cg = getGlyphBitmap(run.fid, px, info[i].codepoint);
+                      if (cg && cg->alpha && cg->w > 0 && cg->h > 0) {
+                          int gx = (int)lroundf(pen_x + pos[i].x_offset * sc) + cg->x0;
+                          int gy = (int)lroundf(base_y - pos[i].y_offset * sc) + cg->y0;
+                          for (int r = 0; r < cg->h; r++) {
+                              int py = gy + r;
+                              if ((unsigned)py >= 240) continue;
+                              for (int c = 0; c < cg->w; c++) {
+                                  int px_x = gx + c;
+                                  if (px_x >= max_x) continue;
+                                  uint8_t a = cg->alpha[r * cg->w + c];
+                                  if (a >= 12) blendPixel565(px_x, py, a, fr, fg, fb_c);
+                              }
+                          }
+                      }
+                      pen_x += adv;
+                  }
+              }
+              return (int)pen_x - x;
+          }
+
+          void drawUTF8Right(const String &str, int right_x, int y_top, uint8_t px, uint16_t col565) {
+              int w = measureUTF8(str, px);
+              drawUTF8(str, right_x - w, y_top, px, col565, right_x + 2, false);
+          }
+
+          void drawUTF8Center(const String &str, int cx, int y_top, uint8_t px, uint16_t col565) {
+              int w = measureUTF8(str, px);
+              drawUTF8(str, cx - (w / 2), y_top, px, col565, 318, false);
+          }
+
+          // ===================================================================
+          // === UTILITIES: UTF-8, HTML/XML DECODE, URL ENCODE =================
+          // ===================================================================
+          static void appendUTF8(String &out, uint32_t cp) {
+              if (cp < 0x80) {
+                  out += (char)cp;
+              } else if (cp < 0x800) {
+                  out += (char)(0xC0 | (cp >> 6));
+                  out += (char)(0x80 | (cp & 0x3F));
+              } else if (cp < 0x10000) {
+                  out += (char)(0xE0 | (cp >> 12));
+                  out += (char)(0x80 | ((cp >> 6) & 0x3F));
+                  out += (char)(0x80 | (cp & 0x3F));
+              } else {
+                  out += (char)(0xF0 | (cp >> 18));
+                  out += (char)(0x80 | ((cp >> 12) & 0x3F));
+                  out += (char)(0x80 | ((cp >> 6) & 0x3F));
+                  out += (char)(0x80 | (cp & 0x3F));
+              }
+          }
+
+          String urlEncode(const String &s) {
+              const char *hex = "0123456789ABCDEF";
+              String out;
+              for (int i = 0; i < (int)s.length(); i++) {
+                  uint8_t c = (uint8_t)s[i];
+                  if (isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') {
+                      out += (char)c;
+                  } else if (c == ' ') {
+                      out += "%20";
+                  } else {
+                      out += '%';
+                      out += hex[(c >> 4) & 0xF];
+                      out += hex[c & 0xF];
+                  }
+              }
+              return out;
+          }
+
+          String decodeEntities(const String &in) {
+              String s = in;
+              if (s.indexOf('&') < 0) return s;
+              String out;
+              out.reserve(s.length());
+              int i = 0, n = s.length();
+              while (i < n) {
+                  int amp = s.indexOf('&', i);
+                  if (amp < 0) { out += s.substring(i); break; }
+                  out += s.substring(i, amp);
+                  int semi = s.indexOf(';', amp + 1);
+                  if (semi < 0 || semi - amp > 12) { out += '&'; i = amp + 1; continue; }
+                  String ent = s.substring(amp + 1, semi);
+                  if (ent == "amp") out += '&';
+                  else if (ent == "lt") out += '<';
+                  else if (ent == "gt") out += '>';
+                  else if (ent == "quot") out += '"';
+                  else if (ent == "apos" || ent == "#39") out += '\'';
+                  else if (ent == "nbsp") out += ' ';
+                  else if (ent == "ndash" || ent == "mdash") out += '-';
+                  else if (ent == "lsquo" || ent == "rsquo") out += '\'';
+                  else if (ent == "ldquo" || ent == "rdquo") out += '"';
+                  else if (ent == "hellip") out += "...";
+                  else if (ent.startsWith("#")) {
+                      uint32_t code = 0;
+                      if (ent.length() > 2 && (ent[1] == 'x' || ent[1] == 'X')) {
+                          code = (uint32_t)strtoul(ent.c_str() + 2, nullptr, 16);
+                      } else {
+                          code = (uint32_t)strtoul(ent.c_str() + 1, nullptr, 10);
+                      }
+                      if (code >= 32) appendUTF8(out, code);
+                      else out += ' ';
+                  } else {
+                      out += ' ';
+                  }
+                  i = semi + 1;
+              }
+              return out;
+          }
+
+          String stripHtmlTags(const String &html) {
+              String out;
+              out.reserve(html.length() / 2 + 16);
+              int i = 0, n = html.length();
+              while (i < n) {
+                  int lt = html.indexOf('<', i);
+                  if (lt < 0) { out += html.substring(i); break; }
+                  out += html.substring(i, lt);
+                  int gt = html.indexOf('>', lt + 1);
+                  if (gt < 0) break;
+                  String tag = html.substring(lt + 1, gt);
+                  tag.trim();
+                  tag.toLowerCase();
+                  if (tag.startsWith("script") || tag.startsWith("style") || tag.startsWith("head")) {
+                      String tname = tag.startsWith("script") ? "</script>" : (tag.startsWith("style") ? "</style>" : "</head>");
+                      int cl = html.indexOf(tname, gt + 1);
+                      if (cl >= 0) { i = cl + tname.length(); continue; }
+                  }
+                  if (tag.startsWith("p") || tag.startsWith("/p") || tag.startsWith("br") ||
+                      tag.startsWith("div") || tag.startsWith("li") || tag.startsWith("h1") ||
+                      tag.startsWith("h2") || tag.startsWith("h3")) {
+                      out += '\n';
+                  }
+                  i = gt + 1;
+              }
+              out = decodeEntities(out);
+              out.replace("\r", "");
+              String clean;
+              clean.reserve(out.length());
+              int pos = 0;
+              while (pos < (int)out.length()) {
+                  int nl = out.indexOf('\n', pos);
+                  String ln = (nl < 0) ? out.substring(pos) : out.substring(pos, nl);
+                  ln.trim();
+                  if (ln.length() > 0) {
+                      if (clean.length() > 0) clean += '\n';
+                      clean += ln;
+                  }
+                  if (nl < 0) break;
+                  pos = nl + 1;
+              }
+              return clean;
+          }
+
+          // ===================================================================
+          // === STATE, CONFIG (/cfg/bangla_os.json), WIFI & BRIGHTNESS ========
+          // ===================================================================
+          int orig_bl = 75;
+          int app_bl = 50;
+          int theme_idx = 0;
+          int font_sz = 17;
+          unsigned long last_input_ms = 0;
+          bool screen_sleeping = false;
+
+          struct WifiCred { String ssid, pass; };
+          std::vector<WifiCred> wifi_creds;
+
+          struct SavedProg {
+              String id, title, src, url, fmt;
+              int ch, pg, pct;
+              struct BM { int ch, pg; String snip; };
+              std::vector<BM> bms;
+          };
+          std::vector<SavedProg> saved_books;
+
+          struct CustomFeed { String title, url; };
+          std::vector<CustomFeed> custom_blogs;
+
+          void setBacklight(int pct) {
+              pct = constrain(pct, 0, 100);
+              if (pct == 0) tft.setBrightness(0);
+              else tft.setBrightness((pct * 255) / 100);
+          }
+
+          void loadSharedConfigs() {
+              LittleFS.mkdir("/cfg");
+              File fb = LittleFS.open("/backlight.cfg", "r");
+              if (fb) {
+                  String s = fb.readStringUntil('\n');
+                  fb.close();
+                  s.trim();
+                  int v = s.toInt();
+                  if (v >= 5 && v <= 100) orig_bl = v;
+              }
+              app_bl = constrain(orig_bl, MIN_BL, MAX_BL);
+              setBacklight(orig_bl);
+
+              wifi_creds.clear();
+              File fw = LittleFS.open("/wifi_config.py", "r");
+              if (fw) {
+                  String py = fw.readString();
+                  fw.close();
+                  int d1 = py.indexOf('{');
+                  int d2 = py.indexOf('}', d1);
+                  if (d1 >= 0 && d2 > d1) {
+                      String body = py.substring(d1 + 1, d2);
+                      int p = 0;
+                      while (p < (int)body.length()) {
+                          int q1 = body.indexOf('"', p);
+                          int sq1 = body.indexOf('\'', p);
+                          char qc = '"';
+                          if (q1 < 0 || (sq1 >= 0 && sq1 < q1)) { q1 = sq1; qc = '\''; }
+                          if (q1 < 0) break;
+                          int q2 = body.indexOf(qc, q1 + 1);
+                          if (q2 < 0) break;
+                          String ssid = body.substring(q1 + 1, q2);
+                          int col = body.indexOf(':', q2 + 1);
+                          if (col < 0) break;
+                          int p1 = body.indexOf('"', col + 1);
+                          int sp1 = body.indexOf('\'', col + 1);
+                          char pc = '"';
+                          if (p1 < 0 || (sp1 >= 0 && sp1 < p1)) { p1 = sp1; pc = '\''; }
+                          if (p1 < 0) break;
+                          int p2 = body.indexOf(pc, p1 + 1);
+                          if (p2 < 0) break;
+                          String pass = body.substring(p1 + 1, p2);
+                          if (ssid.length() > 0) wifi_creds.push_back({ssid, pass});
+                          p = p2 + 1;
+                      }
+                  }
+              }
+
+              File fc = LittleFS.open(CFG_PATH, "r");
+              if (fc) {
+                  JsonDocument doc;
+                  if (!deserializeJson(doc, fc)) {
+                      theme_idx = doc["theme"] | 0;
+                      if (theme_idx < 0 || theme_idx >= 4) theme_idx = 0;
+                      font_sz = doc["font"] | 17;
+                      if (font_sz != 15 && font_sz != 17 && font_sz != 19 && font_sz != 21) font_sz = 17;
+
+                      saved_books.clear();
+                      for (JsonObject s : doc["saved"].as<JsonArray>()) {
+                          SavedProg sp;
+                          sp.id = s["id"].as<String>();
+                          sp.title = s["title"].as<String>();
+                          sp.src = s["src"].as<String>();
+                          sp.url = s["url"].as<String>();
+                          sp.fmt = s["fmt"].as<String>();
+                          sp.ch = s["ch"] | 0;
+                          sp.pg = s["pg"] | 0;
+                          sp.pct = s["pct"] | 0;
+                          for (JsonObject b : s["bms"].as<JsonArray>()) {
+                              sp.bms.push_back({b["ch"] | 0, b["pg"] | 0, b["txt"].as<String>()});
+                          }
+                          saved_books.push_back(sp);
+                      }
+
+                      custom_blogs.clear();
+                      for (JsonObject cb : doc["blogs"].as<JsonArray>()) {
+                          custom_blogs.push_back({cb["title"].as<String>(), cb["url"].as<String>()});
+                      }
+                  }
+                  fc.close();
+              }
+          }
+
+          void saveCfg() {
+              LittleFS.mkdir("/cfg");
+              JsonDocument doc;
+              doc["theme"] = theme_idx;
+              doc["font"] = font_sz;
+              JsonArray sarr = doc["saved"].to<JsonArray>();
+              for (auto &sp : saved_books) {
+                  JsonObject o = sarr.add<JsonObject>();
+                  o["id"] = sp.id;
+                  o["title"] = sp.title;
+                  o["src"] = sp.src;
+                  o["url"] = sp.url;
+                  o["fmt"] = sp.fmt;
+                  o["ch"] = sp.ch;
+                  o["pg"] = sp.pg;
+                  o["pct"] = sp.pct;
+                  JsonArray barr = o["bms"].to<JsonArray>();
+                  for (auto &b : sp.bms) {
+                      JsonObject bo = barr.add<JsonObject>();
+                      bo["ch"] = b.ch;
+                      bo["pg"] = b.pg;
+                      bo["txt"] = b.snip;
+                  }
+              }
+              JsonArray bga = doc["blogs"].to<JsonArray>();
+              for (auto &cb : custom_blogs) {
+                  JsonObject o = bga.add<JsonObject>();
+                  o["title"] = cb.title;
+                  o["url"] = cb.url;
+              }
+              File fc = LittleFS.open(CFG_PATH, "w");
+              if (fc) { serializeJson(doc, fc); fc.close(); }
+          }
+
+          void exitToLauncher() {
+              setBacklight(orig_bl);
+              WiFi.disconnect(true);
+              WiFi.mode(WIFI_OFF);
+              fb.fillSprite(COL_BLACK);
+              drawUTF8Center("লঞ্চারে ফিরে যাওয়া হচ্ছে...", 160, 108, 17, COL_GREEN);
+              fb.pushSprite(0, 0);
+              delay(400);
+              const esp_partition_t *part = esp_partition_find_first(
+                  ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_FACTORY, nullptr
+              );
+              if (part) {
+                  esp_ota_set_boot_partition(part);
+                  delay(150);
+              }
+              esp_restart();
+          }
+
+          // ===================================================================
+          // === DATA & NETWORK (HTTPS STREAM CAP IN PSRAM) ====================
+          // ===================================================================
+          String status_msg = "";
+          unsigned long status_until = 0;
+
+          void setStatus(const String &m, unsigned long ms = 2200) {
+              status_msg = m;
+              status_until = millis() + ms;
+          }
+
+          void drawLoadingOverlay(const String &title, const String &sub, int pct = -1) {
+              fb.fillRect(30, 74, 260, 92, COL_BLACK);
+              fb.drawRoundRect(30, 74, 260, 92, 8, COL_GREEN);
+              drawUTF8Center(title, 160, 88, 16, COL_GREEN);
+              drawUTF8Center(sub, 160, 114, 14, COL_WHITE);
+              if (pct >= 0) {
+                  fb.drawRect(50, 140, 220, 10, COL_BORDER);
+                  fb.fillRect(52, 142, (constrain(pct, 0, 100) * 216) / 100, 6, COL_GREEN);
+              }
+              fb.pushSprite(0, 0);
+          }
+
+          bool ensureWiFi() {
+              if (WiFi.status() == WL_CONNECTED) return true;
+              if (wifi_creds.empty()) {
+                  drawLoadingOverlay("Wi-Fi পাওয়া যায়নি", "/wifi_config.py চেক করুন", -1);
+                  delay(1600);
+                  return false;
+              }
+              WiFi.mode(WIFI_STA);
+              for (auto &wc : wifi_creds) {
+                  drawLoadingOverlay("Wi-Fi কানেক্ট হচ্ছে...", wc.ssid, 20);
+                  WiFi.begin(wc.ssid.c_str(), wc.pass.c_str());
+                  unsigned long st = millis();
+                  while (WiFi.status() != WL_CONNECTED && millis() - st < 9000) {
+                      delay(150);
+                  }
+                  if (WiFi.status() == WL_CONNECTED) {
+                      last_input_ms = millis();
+                      return true;
+                  }
+                  WiFi.disconnect();
+              }
+              drawLoadingOverlay("Wi-Fi ব্যর্থ হয়েছে", "নেটওয়ার্ক চেক করুন", -1);
+              delay(1400);
+              return false;
+          }
+
+          bool httpGetString(const String &url, String &out, size_t max_bytes = 260000) {
+              if (!ensureWiFi()) return false;
+              WiFiClientSecure client;
+              client.setInsecure();
+              HTTPClient http;
+              http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+              http.setUserAgent("BanglaReaderOS/1.0 (ESP32-S3)");
+              http.setTimeout(13000);
+              if (!http.begin(client, url)) return false;
+              int code = http.GET();
+              if (code < 200 || code >= 400) {
+                  http.end();
+                  return false;
+              }
+              int total = http.getSize();
+              WiFiClient *stream = http.getStreamPtr();
+              out = "";
+              out.reserve(total > 0 && (size_t)total < max_bytes ? total + 16 : 65536);
+              uint8_t buf[1024];
+              size_t got = 0;
+              unsigned long last_ui = 0;
+              while (http.connected() && got < max_bytes) {
+                  size_t avail = stream->available();
+                  if (avail) {
+                      int rd = stream->readBytes(buf, avail > sizeof(buf) ? sizeof(buf) : avail);
+                      if (rd > 0) {
+                          out.concat((const char*)buf, rd);
+                          got += rd;
+                          if (millis() - last_ui > 180) {
+                              int pct = (total > 0) ? (int)((got * 100) / total) : min(90, (int)(15 + got / 2500));
+                              drawLoadingOverlay("ডাউনলোড হচ্ছে...", String((int)(got / 1024)) + " KB", pct);
+                              last_ui = millis();
+                          }
+                      }
+                  } else {
+                      delay(5);
+                      if (total > 0 && got >= (size_t)total) break;
+                      if (!http.connected()) break;
+                  }
+              }
+              http.end();
+              last_input_ms = millis();
+              return out.length() > 0;
+          }
+
+          // ===================================================================
+          // === DATA MODELS: RSS, WIKI, EBOOK (EPUB/TXT/MD), BLOGS ============
+          // ===================================================================
+          struct FeedSource { const char *title, *tag, *url, *fb_url; };
+          static const FeedSource BN_NEWS[] = {
+              { "সংবাদ খুঁজুন (Search)", "খুঁজুন", "search", "" },
+              { "প্রথম আলো", "প্রথম", "https://www.prothomalo.com/feed/",
+                "https://news.google.com/rss/search?q=site:prothomalo.com&hl=bn&gl=BD&ceid=BD:bn" },
+              { "বিবিসি বাংলা", "BBC", "https://feeds.bbci.co.uk/bengali/rss.xml",
+                "https://news.google.com/rss/search?q=site:bbc.com/bengali&hl=bn&gl=BD&ceid=BD:bn" },
+              { "বাংলা ট্রিবিউন", "ট্রিবিউন", "https://www.banglatribune.com/feed",
+                "https://news.google.com/rss/search?q=site:banglatribune.com&hl=bn&gl=BD&ceid=BD:bn" },
+              { "জাগোনিউজ২৪", "জাগো", "https://www.jagonews24.com/rss/rss.xml", "" },
+              { "কালের কণ্ঠ", "কালের", "https://www.kalerkantho.com/rss.xml", "" },
+              { "যুগান্তর", "যুগান্তর", "https://www.jugantor.com/feed/rss.xml", "" },
+              { "বাংলাদেশ শীর্ষ খবর", "গুগল", "https://news.google.com/rss?hl=bn&gl=BD&ceid=BD:bn", "" },
+          };
+
+          static const FeedSource BN_BLOGS[] = {
+              { "নতুন বাংলা ব্লগ খুঁজুন", "খুঁজুন", "blog_search", "" },
+              { "কাস্টম RSS যোগ করুন", "+RSS", "add_blog", "" },
+              { "রোর বাংলা (Roar)", "ব্লগ", "https://bangla.roar.media/feed/",
+                "https://news.google.com/rss/search?q=site:roar.media/bangla&hl=bn&gl=BD&ceid=BD:bn" },
+              { "টেকটিউনস (Tech)", "টেক", "https://www.techtunes.io/feed",
+                "https://news.google.com/rss/search?q=site:techtunes.io&hl=bn&gl=BD&ceid=BD:bn" },
+              { "সচলায়তন ব্লগ", "সাহিত্য", "https://www.sachalayatan.com/rss.xml",
+                "https://news.google.com/rss/search?q=site:sachalayatan.com&hl=bn&gl=BD&ceid=BD:bn" },
+              { "বিজ্ঞানযাত্রা", "বিজ্ঞান", "https://www.bigganjatra.org/feed/", "" },
+              { "উন্মুক্ত বাংলা প্রযুক্তি", "টেক", "https://news.google.com/rss/search?q=%E0%A6%AC%E0%A6%BE%E0%A6%82%E0%A6%B2%E0%A6%BE+%E0%A6%AC%E0%A7%8D%E0%A6%B2%E0%A6%97+%E0%A6%AA%E0%A7%8D%E0%A6%B0%E0%A6%AF%E0%A7%81%E0%A6%95%E0%A7%8D%E0%A6%A4%E0%A6%BF&hl=bn&gl=BD&ceid=BD:bn", "" },
+          };
+
+          static const char* WIKI_TOPICS[] = {
+              "বাংলাদেশ", "ওমান", "ঢাকা", "রবীন্দ্রনাথ ঠাকুর",
+              "সৌরজগৎ", "কৃত্রিম বুদ্ধিমত্তা", "বিজ্ঞান", "মহাশূন্য"
+          };
+
+          struct RssItem { String title, tag, date, summary; };
+          std::vector<RssItem> rss_items;
+          String cur_feed_title;
+
+          struct LocalBook { String title, path, fmt, tag; };
+          std::vector<LocalBook> local_books;
+
+          std::vector<String> wiki_results;
+
+          struct Chapter { String title, text, href; };
+          std::vector<Chapter> chapters;
+          std::vector<String> pages;
+          String cur_doc_id, cur_doc_title, cur_doc_sub, cur_doc_fmt, cur_doc_src, cur_doc_url;
+          int ch_idx = 0, pg_idx = 0;
+          bool epub_open = false;
+          mz_zip_archive epub_zip;
+
+          enum PageState {
+              PG_HOME, PG_RSS_LIST, PG_WIKI_RESULTS, PG_READER,
+              PG_READER_MENU, PG_TOC, PG_BOOKMARKS, PG_EXIT_CONFIRM
+          };
+          PageState pg = PG_HOME;
+          int home_tab = 0;
+          int home_sel = 0, list_sel = 0, menu_sel = 0, toc_sel = 0, bm_sel = 0, exit_sel = 1;
+          bool hud_vis = true;
+          unsigned long hud_until = 0;
+
+          // ===================================================================
+          // === ON-SCREEN BANGLA + ENGLISH KEYBOARD ===========================
+          // ===================================================================
+          static const char* KB_BN1[40] = {
+              "অ","আ","ই","ঈ","উ","ঊ","ঋ","এ",
+              "ঐ","ও","ঔ","া","ি","ী","ু","ূ",
+              "ৃ","ে","ৈ","ো","ৌ","্","ং","ঃ",
+              "ক","খ","গ","ঘ","ঙ","চ","ছ","জ",
+              "ঝ","ঞ","ট","ঠ","ড","ঢ","ণ","ত"
+          };
+          static const char* KB_BN2[40] = {
+              "থ","দ","ধ","ন","প","ফ","ব","ভ",
+              "ম","য","র","ল","শ","ষ","স","হ",
+              "ড়","ঢ়","য়","ৎ","ঁ","।","০","১",
+              "২","৩","৪","৫","৬","৭","৮","৯",
+              "SPC","DEL","BN1","ABC","123","CLR",".", "OK"
+          };
+          static const char* KB_EN[40] = {
+              "a","b","c","d","e","f","g","h",
+              "i","j","k","l","m","n","o","p",
+              "q","r","s","t","u","v","w","x",
+              "y","z","0","1","2","3","4","5",
+              "SPC","DEL","BN1","BN2","123","/",":","OK"
+          };
+          static const char* KB_SYM[40] = {
+              "6","7","8","9",".","-","_","/",
+              ":","?","&","=","+","@","#","!",
+              "A","B","C","D","E","F","G","H",
+              "I","J","K","L","M","N","O","P",
+              "SPC","DEL","BN1","BN2","ABC","CLR","~","OK"
+          };
+
+          bool readButtonEdge(int pin, bool &prev) {
+              bool now = (digitalRead(pin) == LOW);
+              bool p = (now && !prev);
+              prev = now;
+              return p;
+          }
+
+          String askTextKB(const String &title, const String &initial = "") {
+              String text = initial;
+              int page_k = 0;
+              int kx = 0, ky = 0;
+              bool p1 = (digitalRead(PIN_B1) == LOW);
+              bool p2 = (digitalRead(PIN_B2) == LOW);
+              bool p3 = (digitalRead(PIN_B3) == LOW);
+              unsigned long last_joy = 0;
+
+              while (true) {
+                  fb.fillSprite(COL_BLACK);
+                  drawUTF8(title, 8, 4, 14, COL_GREEN, 240, true);
+                  drawUTF8Right(page_k == 0 ? "BN1" : (page_k == 1 ? "BN2" : (page_k == 2 ? "abc" : "123")), 312, 4, 14, COL_AMBER);
+                  fb.drawRoundRect(6, 24, 308, 28, 5, COL_GREEN);
+                  drawUTF8(text + "_", 12, 29, 16, COL_WHITE, 308, false);
+
+                  const char** grid = (page_k == 0) ? KB_BN1 : (page_k == 1) ? KB_BN2 : (page_k == 2 ? KB_EN : KB_SYM);
+                  for (int r = 0; r < 5; r++) {
+                      for (int c = 0; c < 8; c++) {
+                          int idx = r * 8 + c;
+                          int bx = 6 + c * 39;
+                          int by = 58 + r * 32;
+                          bool sel = (c == kx && r == ky);
+                          fb.fillRoundRect(bx, by, 37, 29, 4, sel ? COL_YELLOW : 0x1082);
+                          fb.drawRoundRect(bx, by, 37, 29, 4, sel ? COL_YELLOW : COL_BORDER);
+                          String kstr = grid[idx];
+                          uint8_t fs = (kstr.length() >= 3 && !isBengaliCP((uint8_t)kstr[0])) ? 11 : 15;
+                          drawUTF8Center(kstr, bx + 18, by + (fs == 11 ? 8 : 5), fs, sel ? COL_BLACK : COL_WHITE);
+                      }
+                  }
+                  drawUTF8Center("Joy:Move  B1:Type  B3:Mode  B2:Back/Del", 160, 223, 11, COL_GRAY);
+                  fb.pushSprite(0, 0);
+
+                  delay(20);
+                  int jx = analogRead(PIN_JOY_X);
+                  int jy = analogRead(PIN_JOY_Y);
+                  if (millis() - last_joy > 155) {
+                      if (jx > 3000) { ky = (ky + 4) % 5; last_joy = millis(); }
+                      else if (jx < 1000) { ky = (ky + 1) % 5; last_joy = millis(); }
+                      else if (jy < 1000) { kx = (kx + 7) % 8; last_joy = millis(); }
+                      else if (jy > 3000) { kx = (kx + 1) % 8; last_joy = millis(); }
+                  }
+                  if (readButtonEdge(PIN_B3, p3)) {
+                      page_k = (page_k + 1) % 4;
+                  }
+                  if (readButtonEdge(PIN_B2, p2)) {
+                      if (text.length() == 0) return "";
+                      int n = text.length();
+                      while (n > 0 && ((uint8_t)text[n - 1] & 0xC0) == 0x80) n--;
+                      if (n > 0) n--;
+                      text = text.substring(0, n);
+                  }
+                  if (readButtonEdge(PIN_B1, p1)) {
+                      String k = grid[ky * 8 + kx];
+                      if (k == "OK") return text;
+                      else if (k == "SPC") text += " ";
+                      else if (k == "CLR") text = "";
+                      else if (k == "BN1") page_k = 0;
+                      else if (k == "BN2") page_k = 1;
+                      else if (k == "ABC") page_k = 2;
+                      else if (k == "123") page_k = 3;
+                      else if (k == "DEL") {
+                          int n = text.length();
+                          while (n > 0 && ((uint8_t)text[n - 1] & 0xC0) == 0x80) n--;
+                          if (n > 0) n--;
+                          text = text.substring(0, n);
+                      } else {
+                          text += k;
+                      }
+                  }
+              }
+          }
+
+          // ===================================================================
+          // === PARSERS: RSS XML, WIKI JSON, EPUB/TXT CHAPTERS & PAGINATION ===
+          // ===================================================================
+          String xmlTag(const String &blk, const String &tag) {
+              String low = blk;
+              low.toLowerCase();
+              int s1 = low.indexOf("<" + tag);
+              if (s1 < 0) return "";
+              int gt = blk.indexOf('>', s1);
+              if (gt < 0) return "";
+              if (tag == "link") {
+                  String sub = blk.substring(s1, gt);
+                  int hi = sub.indexOf("href=\"");
+                  if (hi >= 0) {
+                      int he = sub.indexOf('"', hi + 6);
+                      if (he > hi + 6) return sub.substring(hi + 6, he);
+                  }
+              }
+              int s2 = low.indexOf("</" + tag + ">", gt + 1);
+              if (s2 < 0) return "";
+              String val = blk.substring(gt + 1, s2);
+              val.trim();
+              if (val.startsWith("<![CDATA[") && val.endsWith("]]>")) {
+                  val = val.substring(9, val.length() - 3);
+                  val.trim();
+              }
+              return val;
+          }
+
+          void parseRssXml(const String &xml, const String &title_fb) {
+              rss_items.clear();
+              String low = xml;
+              low.toLowerCase();
+              bool is_atom = (low.indexOf("<entry") >= 0 && low.indexOf("<item") < 0);
+              String tag = is_atom ? "entry" : "item";
+              String open_t = "<" + tag;
+              String close_t = "</" + tag + ">";
+
+              int first = low.indexOf(open_t);
+              String hdr = (first > 0) ? xml.substring(0, first) : xml.substring(0, min(2000, (int)xml.length()));
+              cur_feed_title = stripHtmlTags(xmlTag(hdr, "title"));
+              if (cur_feed_title.length() == 0) cur_feed_title = title_fb;
+
+              int pos = 0;
+              while ((int)rss_items.size() < 24) {
+                  int s1 = low.indexOf(open_t, pos);
+                  if (s1 < 0) break;
+                  int s2 = low.indexOf(close_t, s1);
+                  if (s2 < 0) break;
+                  String blk = xml.substring(s1, s2 + close_t.length());
+                  pos = s2 + close_t.length();
+
+                  RssItem it;
+                  it.title = stripHtmlTags(xmlTag(blk, "title"));
+                  it.date = stripHtmlTags(xmlTag(blk, "pubdate"));
+                  if (it.date.length() == 0) it.date = stripHtmlTags(xmlTag(blk, "published"));
+                  if (it.date.length() > 16) it.date = it.date.substring(0, 16);
+                  it.tag = (it.date.length() >= 6) ? it.date.substring(0, 6) : "RSS";
+
+                  String body = xmlTag(blk, "content:encoded");
+                  if (body.length() == 0) body = xmlTag(blk, "description");
+                  if (body.length() == 0) body = xmlTag(blk, "summary");
+                  it.summary = stripHtmlTags(body);
+                  if (it.summary.length() == 0) it.summary = it.title;
+                  if (it.title.length() > 0) rss_items.push_back(it);
+              }
+          }
+
+          bool isBnChapter(const String &s) {
+              if (s.length() == 0 || s.length() > 75) return false;
+              String u = s; u.toUpperCase();
+              if (u.startsWith("CHAPTER ") || u.startsWith("PART ") || u.startsWith("BOOK ")) return true;
+              if (s.startsWith("অধ্যায়") || s.startsWith("অধ্যায়") || s.startsWith("পর্ব") || s.startsWith("পরিচ্ছেদ")) return true;
+              return false;
+          }
+
+          void formatTextChapters(const String &raw, bool is_md) {
+              chapters.clear();
+              String cur_t = "শুরু";
+              String cur_b = "";
+              int pos = 0, n = raw.length();
+              while (pos < n) {
+                  int nl = raw.indexOf('\n', pos);
+                  String ln = (nl < 0) ? raw.substring(pos) : raw.substring(pos, nl);
+                  ln.replace("\r", "");
+                  ln.trim();
+                  pos = (nl < 0) ? n : nl + 1;
+                  if (ln.length() == 0) continue;
+
+                  if (is_md && ln.startsWith("#")) {
+                      String hd = ln;
+                      while (hd.startsWith("#")) hd = hd.substring(1);
+                      hd.trim();
+                      if (ln.startsWith("# ") && cur_b.length() > 140) {
+                          chapters.push_back({cur_t, cur_b, ""});
+                          cur_t = hd; cur_b = "[ " + hd + " ]";
+                      } else {
+                          if (cur_b.length() > 0) cur_b += "\n";
+                          cur_b += "[ " + hd + " ]";
+                      }
+                      continue;
+                  }
+                  if (isBnChapter(ln) && cur_b.length() > 140) {
+                      chapters.push_back({cur_t, cur_b, ""});
+                      cur_t = ln; cur_b = "[ " + ln + " ]";
+                      continue;
+                  }
+                  if (cur_b.length() > 0) cur_b += "\n";
+                  cur_b += ln;
+              }
+              if (cur_b.length() > 0 || chapters.empty()) {
+                  chapters.push_back({cur_t, cur_b.length() ? cur_b : "খালি ফাইল", ""});
+              }
+          }
+
+          void paginateScreen(const String &txt, uint8_t px, bool has_title) {
+              pages.clear();
+              int line_h = px + 4;
+              int usable_h = 232;
+              int norm_lines = max(4, usable_h / line_h);
+              int p0_lines = max(2, (usable_h - (has_title ? 54 : 36)) / line_h);
+              const int max_w = 304;
+
+              std::vector<String> vlines;
+              int pos = 0, n = txt.length();
+              while (pos < n) {
+                  int nl = txt.indexOf('\n', pos);
+                  String para = (nl < 0) ? txt.substring(pos) : txt.substring(pos, nl);
+                  pos = (nl < 0) ? n : nl + 1;
+                  para.trim();
+                  if (para.length() == 0) continue;
+                  if (!para.startsWith("[") && !para.startsWith("*")) para = "  " + para;
+
+                  String cur_ln = "";
+                  int wp = 0, pn = para.length();
+                  while (wp < pn) {
+                      int sp = para.indexOf(' ', wp);
+                      String w = (sp < 0) ? para.substring(wp) : para.substring(wp, sp);
+                      wp = (sp < 0) ? pn : sp + 1;
+                      if (w.length() == 0) continue;
+
+                      String cand = cur_ln.length() ? (cur_ln + " " + w) : w;
+                      if (measureUTF8(cand, px) <= max_w) {
+                          cur_ln = cand;
+                      } else {
+                          if (cur_ln.length() > 0) vlines.push_back(cur_ln);
+                          if (measureUTF8(w, px) <= max_w) {
+                              cur_ln = w;
+                          } else {
+                              String part = "";
+                              int wi = 0, wn = w.length();
+                              while (wi < wn) {
+                                  int prev_wi = wi;
+                                  uint32_t dummy;
+                                  nextUTF8(w.c_str(), wi, wn, dummy);
+                                  String chs = w.substring(prev_wi, wi);
+                                  if (measureUTF8(part + chs + "-", px) > max_w && part.length() > 0) {
+                                      vlines.push_back(part + "-");
+                                      part = chs;
+                                  } else {
+                                      part += chs;
+                                  }
+                              }
+                              cur_ln = part;
+                          }
+                      }
+                  }
+                  if (cur_ln.length() > 0) vlines.push_back(cur_ln);
+              }
+              if (vlines.empty()) vlines.push_back("কোনো লেখা নেই");
+
+              int idx = 0, total = vlines.size();
+              while (idx < total) {
+                  int cap = pages.empty() ? p0_lines : norm_lines;
+                  String pg_str = "";
+                  for (int k = 0; k < cap && idx < total; k++, idx++) {
+                      if (k > 0) pg_str += '\n';
+                      pg_str += vlines[idx];
+                  }
+                  pages.push_back(pg_str);
+              }
+              if (pages.empty()) pages.push_back("কোনো লেখা নেই");
+          }
+
+          // ===================================================================
+          // === EPUB IN-RAM READER (MINIZ) ====================================
+          // ===================================================================
+          void closeEpub() {
+              if (epub_open) {
+                  mz_zip_reader_end(&epub_zip);
+                  epub_open = false;
+              }
+          }
+
+          String readEpubEntry(const String &name) {
+              if (!epub_open) return "";
+              size_t sz = 0;
+              void *p = mz_zip_reader_extract_file_to_heap(&epub_zip, name.c_str(), &sz, 0);
+              if (!p) return "";
+              String res;
+              res.concat((const char*)p, sz);
+              mz_free(p);
+              return res;
+          }
+
+          static String xmlAttr(const String &tag, const String &attr) {
+              String low = tag; low.toLowerCase();
+              for (int q = 0; q < 2; q++) {
+                  String pat = attr + (q == 0 ? "=\"" : "='");
+                  int i = low.indexOf(pat);
+                  if (i >= 0) {
+                      int vs = i + pat.length();
+                      int e = tag.indexOf(q == 0 ? '"' : '\'', vs);
+                      if (e > vs) return tag.substring(vs, e);
+                  }
+              }
+              return "";
+          }
+
+          bool openEpubFile(const String &vfs_path, const String &fallback_title) {
+              closeEpub();
+              memset(&epub_zip, 0, sizeof(epub_zip));
+              String real_p = "/vfs" + vfs_path;
+              if (!mz_zip_reader_init_file(&epub_zip, real_p.c_str(), 0)) return false;
+              epub_open = true;
+
+              String cont = readEpubEntry("META-INF/container.xml");
+              String opf_p = "";
+              int rf = cont.indexOf("rootfile");
+              if (rf >= 0) opf_p = xmlAttr(cont.substring(rf), "full-path");
+              if (opf_p.length() == 0) {
+                  int num = (int)mz_zip_reader_get_num_files(&epub_zip);
+                  for (int i = 0; i < num; i++) {
+                      char fn[256];
+                      mz_zip_reader_get_filename(&epub_zip, i, fn, sizeof(fn));
+                      String s = fn;
+                      if (s.endsWith(".opf")) { opf_p = s; break; }
+                  }
+              }
+
+              chapters.clear();
+              cur_doc_title = fallback_title;
+              if (opf_p.length() == 0) return false;
+
+              String opf_dir = "";
+              int sl = opf_p.lastIndexOf('/');
+              if (sl >= 0) opf_dir = opf_p.substring(0, sl + 1);
+
+              String opf = readEpubEntry(opf_p);
+              String t = stripHtmlTags(xmlTag(opf, "dc:title"));
+              if (t.length() > 0) cur_doc_title = t;
+
+              struct ManItem { String id, href; };
+              std::vector<ManItem> manifest;
+              String low = opf; low.toLowerCase();
+              int pos = 0;
+              while (true) {
+                  int i1 = low.indexOf("<item", pos);
+                  if (i1 < 0) break;
+                  int gt = opf.indexOf('>', i1);
+                  if (gt < 0) break;
+                  pos = gt + 1;
+                  String tg = opf.substring(i1, gt + 1);
+                  String id = xmlAttr(tg, "id");
+                  String href = xmlAttr(tg, "href");
+                  if (id.length() && href.length()) manifest.push_back({id, opf_dir + href});
+              }
+
+              pos = 0;
+              while (true) {
+                  int r1 = low.indexOf("<itemref", pos);
+                  if (r1 < 0) break;
+                  int gt = opf.indexOf('>', r1);
+                  if (gt < 0) break;
+                  pos = gt + 1;
+                  String idref = xmlAttr(opf.substring(r1, gt + 1), "idref");
+                  for (auto &m : manifest) {
+                      if (m.id == idref) {
+                          chapters.push_back({"অধ্যায় " + String((int)chapters.size() + 1), "", m.href});
+                          break;
+                      }
+                  }
+              }
+              return !chapters.empty();
+          }
+
+          // ===================================================================
+          // === DOCUMENT & PROGRESS MANAGEMENT ================================
+          // ===================================================================
+          void scanLocalBooks() {
+              local_books.clear();
+              File root = LittleFS.open("/books");
+              if (!root || !root.isDirectory()) return;
+              File f = root.openNextFile();
+              while (f) {
+                  String name = f.name();
+                  int sl = name.lastIndexOf('/');
+                  if (sl >= 0) name = name.substring(sl + 1);
+                  String low = name; low.toLowerCase();
+                  if (low.endsWith(".epub") || low.endsWith(".txt") || low.endsWith(".md")) {
+                      String fmt = low.endsWith(".epub") ? "EPUB" : (low.endsWith(".md") ? "MD" : "TXT");
+                      int kb = max(1, (int)(f.size() / 1024));
+                      int dot = name.lastIndexOf('.');
+                      String title = (dot > 0) ? name.substring(0, dot) : name;
+                      local_books.push_back({title, "/books/" + name, fmt, fmt + " " + String(kb) + "K"});
+                  }
+                  f = root.openNextFile();
+              }
+          }
+
+          SavedProg* findSavedDoc(const String &id) {
+              for (auto &sp : saved_books) if (sp.id == id) return &sp;
+              return nullptr;
+          }
+
+          int overallBookPct() {
+              int n_ch = max(1, (int)chapters.size());
+              int n_pg = max(1, (int)pages.size());
+              int ch_p = ((pg_idx + 1) * 100) / n_pg;
+              return min(100, ((ch_idx * 100) + ch_p) / n_ch);
+          }
+
+          void saveDocProgress(bool add_bm) {
+              if (cur_doc_id.length() == 0) return;
+              int pct = overallBookPct();
+              SavedProg *found = findSavedDoc(cur_doc_id);
+              SavedProg entry;
+              if (found) {
+                  entry = *found;
+                  for (int i = 0; i < (int)saved_books.size(); i++) {
+                      if (saved_books[i].id == cur_doc_id) { saved_books.erase(saved_books.begin() + i); break; }
+                  }
+              } else {
+                  entry.id = cur_doc_id;
+                  entry.title = cur_doc_title;
+                  entry.src = cur_doc_src;
+                  entry.url = cur_doc_url;
+                  entry.fmt = cur_doc_fmt;
+              }
+              entry.ch = ch_idx;
+              entry.pg = pg_idx;
+              entry.pct = pct;
+              if (add_bm) {
+                  bool dup = false;
+                  for (auto &b : entry.bms) if (b.ch == ch_idx && b.pg == pg_idx) { dup = true; break; }
+                  if (dup) {
+                      setStatus("আগেই বুকমার্ক করা");
+                  } else {
+                      String sn = pages[pg_idx];
+                      sn.replace("\n", " ");
+                      sn.trim();
+                      if (sn.length() > 40) sn = sn.substring(0, 40);
+                      entry.bms.insert(entry.bms.begin(), {ch_idx, pg_idx, sn});
+                      if (entry.bms.size() > 12) entry.bms.pop_back();
+                      setStatus("বুকমার্ক সেভ হয়েছে!");
+                  }
+              }
+              saved_books.insert(saved_books.begin(), entry);
+              if (saved_books.size() > 15) saved_books.pop_back();
+              saveCfg();
+          }
+
+          void loadChapter(int c_i, int p_i = 0, bool at_end = false) {
+              if (chapters.empty()) return;
+              ch_idx = constrain(c_i, 0, (int)chapters.size() - 1);
+              String body = (cur_doc_fmt == "EPUB" && epub_open) ? stripHtmlTags(readEpubEntry(chapters[ch_idx].href)) : chapters[ch_idx].text;
+              if (body.length() == 0) body = "এই অধ্যায়ে কোনো লেখা নেই।";
+              paginateScreen(body, (uint8_t)font_sz, true);
+              pg_idx = at_end ? (int)pages.size() - 1 : constrain(p_i, 0, (int)pages.size() - 1);
+          }
+
+          // ===================================================================
+          // === UI RENDERING (PURE BLACK, YELLOW SELECTOR, ZERO '|') ==========
+          // ===================================================================
+          void drawTopBar(const String &title, const String &mode_tag, const String &right_txt, uint16_t acc, uint16_t bg, uint16_t bd) {
+              fb.fillRect(0, 0, 320, 26, bg);
+              fb.drawFastHLine(0, 25, 320, bd);
+              String h = (status_msg.length() && (long)(status_until - millis()) > 0) ? status_msg : title;
+              drawUTF8(h, 6, 4, 15, COL_WHITE, 140, true);
+
+              fb.fillRoundRect(144, 4, 40, 17, 4, COL_BLACK);
+              fb.drawRoundRect(144, 4, 40, 17, 4, COL_AMBER);
+              drawUTF8Center(mode_tag, 164, 6, 11, COL_AMBER);
+
+              bool wf = (WiFi.status() == WL_CONNECTED);
+              fb.fillRoundRect(188, 4, 38, 17, 4, wf ? COL_DGREEN : 0x1082);
+              fb.drawRoundRect(188, 4, 38, 17, 4, wf ? 0x05E6 : 0x3186);
+              drawUTF8Center(wf ? "NET" : "OFF", 207, 6, 11, wf ? COL_WHITE : COL_GRAY);
+
+              drawUTF8Right(right_txt, 314, 4, 16, acc);
+          }
+
+          void drawListFrame(const String &head_t, const String &mode_t, const String &r_t,
+                             const std::vector<String> &titles, const std::vector<String> &tags,
+                             int cur_idx, bool show_tabs, const String &sub_hdr, const String &foot) {
+              fb.fillSprite(COL_BLACK);
+              drawTopBar(head_t, mode_t, r_t, COL_GREEN, COL_BLACK, COL_BORDER);
+              fb.fillRect(0, 26, 320, 3, 0x1082);
+
+              if (show_tabs) {
+                  const char* tnames[4] = {"নিউজ", "উইকি", "বই", "ব্লগ"};
+                  for (int i = 0; i < 4; i++) {
+                      int tx = 6 + i * 78;
+                      bool act = (i == home_tab);
+                      fb.fillRoundRect(tx, 32, 74, 24, 6, act ? COL_GREEN : COL_BLACK);
+                      fb.drawRoundRect(tx, 32, 74, 24, 6, act ? COL_GREEN : 0x3186);
+                      drawUTF8Center(tnames[i], tx + 37, 36, 14, act ? COL_BLACK : 0xB596);
+                  }
+              } else {
+                  fb.fillRoundRect(6, 32, 308, 24, 6, COL_BLACK);
+                  fb.drawRoundRect(6, 32, 308, 24, 6, 0x3186);
+                  drawUTF8(sub_hdr, 14, 36, 14, COL_GREEN, 306, true);
+              }
+
+              int total = titles.size();
+              const int VIS = 5;
+              int top_i = (cur_idx >= VIS) ? cur_idx - VIS + 1 : 0;
+
+              for (int slot = 0; slot < VIS; slot++) {
+                  int idx = top_i + slot;
+                  if (idx >= total) break;
+                  int ry = 61 + slot * 32;
+                  bool sel = (idx == cur_idx);
+
+                  fb.fillRoundRect(6, ry, 302, 29, 6, sel ? COL_YELLOW : COL_BLACK);
+                  fb.drawRoundRect(6, ry, 302, 29, 6, sel ? COL_YELLOW : COL_BORDER);
+                  drawUTF8(titles[idx], 15, ry + 6, 15, sel ? COL_BLACK : 0xEF7D, 232, true);
+
+                  if (tags[idx].length() > 0) {
+                      fb.fillRoundRect(242, ry + 5, 60, 19, 4, sel ? COL_BLACK : 0x0841);
+                      fb.drawRoundRect(242, ry + 5, 60, 19, 4, sel ? COL_BLACK : 0x39E7);
+                      drawUTF8Center(tags[idx], 272, ry + 8, 11, sel ? COL_YELLOW : COL_GREEN);
+                  }
+              }
+
+              fb.fillRoundRect(313, 61, 3, 157, 1, 0x18E3);
+              if (total > 0) {
+                  int th = max(22, (157 * min(VIS, total)) / total);
+                  int ty = 61 + (total > 1 ? ((157 - th) * cur_idx) / (total - 1) : 0);
+                  fb.fillRoundRect(313, ty, 3, th, 1, COL_YELLOW);
+              }
+
+              fb.fillRect(0, 224, 320, 16, COL_BLACK);
+              drawUTF8Center(foot, 160, 226, 11, COL_GRAY);
+              fb.pushSprite(0, 0);
+          }
+
+          void renderScreen() {
+              if (pg == PG_HOME) {
+                  std::vector<String> t, tg;
+                  if (home_tab == 0) {
+                      for (auto &f : BN_NEWS) { t.push_back(f.title); tg.push_back(f.tag); }
+                  } else if (home_tab == 1) {
+                      t.push_back("বাংলা উইকিপিডিয়া সার্চ"); tg.push_back("খুঁজুন");
+                      t.push_back("যেকোনো নিবন্ধ (Random)"); tg.push_back("লাইভ");
+                      for (auto *top : WIKI_TOPICS) { t.push_back(top); tg.push_back("পড়ুন"); }
+                  } else if (home_tab == 2) {
+                      for (auto &sp : saved_books) {
+                          t.push_back(sp.title);
+                          tg.push_back(String(sp.pct) + "%");
+                      }
+                      for (auto &lb : local_books) {
+                          t.push_back(lb.title);
+                          tg.push_back(lb.tag);
+                      }
+                      if (t.empty()) { t.push_back("/books ফোল্ডার খালি"); tg.push_back("তথ্য"); }
+                  } else {
+                      for (auto &b : BN_BLOGS) { t.push_back(b.title); tg.push_back(b.tag); }
+                      for (auto &cb : custom_blogs) { t.push_back(cb.title); tg.push_back("ব্লগ"); }
+                  }
+                  if (!t.empty()) home_sel %= (int)t.size();
+                  drawListFrame("বাংলা রিডার", home_tab == 2 ? "BOOK" : "ONLINE", "বাংলা", t, tg, home_sel, true, "",
+                                "L/R:ট্যাব  U/D:নড়ান  B1:খুলুন  B3:রিস্ক্যান/মেনু");
+              } else if (pg == PG_RSS_LIST) {
+                  std::vector<String> t, tg;
+                  for (auto &r : rss_items) { t.push_back(r.title); tg.push_back(r.tag); }
+                  if (t.empty()) { t.push_back("কোনো খবর পাওয়া যায়নি"); tg.push_back(""); }
+                  else list_sel %= (int)t.size();
+                  drawListFrame(cur_feed_title, "RSS", String((int)rss_items.size()) + "টি", t, tg, list_sel, false,
+                                cur_feed_title, "U/D:পছন্দ  B1:পড়ুন  B2:ফিরুন");
+              } else if (pg == PG_WIKI_RESULTS) {
+                  std::vector<String> t, tg;
+                  for (auto &w : wiki_results) { t.push_back(w); tg.push_back("উইকি"); }
+                  if (t.empty()) { t.push_back("কোনো ফলাফল নেই"); tg.push_back(""); }
+                  else list_sel %= (int)t.size();
+                  drawListFrame("উইকিপিডিয়া", "WIKI", String((int)wiki_results.size()) + "টি", t, tg, list_sel, false,
+                                "ফলাফল তালিকা", "U/D:পছন্দ  B1:পড়ুন  B2:ফিরুন");
+              } else if (pg == PG_READER) {
+                  const ReaderTheme &th = THEMES[theme_idx];
+                  fb.fillSprite(th.bg);
+                  int y = 4;
+                  if (pg_idx == 0) {
+                      String t_head = (ch_idx == 0) ? cur_doc_title : chapters[ch_idx].title;
+                      drawUTF8(t_head, 6, y, 18, th.acc, 314, true);
+                      y += 23;
+                      drawUTF8(cur_doc_sub, 6, y, 12, th.sub, 314, true);
+                      y += 16;
+                      fb.drawFastHLine(6, y, 308, th.rule);
+                      y += 5;
+                  }
+                  const String &pg_txt = pages[pg_idx];
+                  int pos = 0, n = pg_txt.length(), lh = font_sz + 4;
+                  while (pos < n && y + font_sz <= 238) {
+                      int nl = pg_txt.indexOf('\n', pos);
+                      String ln = (nl < 0) ? pg_txt.substring(pos) : pg_txt.substring(pos, nl);
+                      drawUTF8(ln, 6, y, (uint8_t)font_sz, th.fg, 314, false);
+                      y += lh;
+                      if (nl < 0) break;
+                      pos = nl + 1;
+                  }
+                  if (hud_vis) {
+                      int pct = overallBookPct();
+                      String r_txt = (chapters.size() > 1)
+                          ? ("C" + String(ch_idx + 1) + " " + String(pct) + "%")
+                          : ("P" + String(pg_idx + 1) + "/" + String((int)pages.size()));
+                      drawTopBar(cur_doc_title, cur_doc_fmt, r_txt, th.acc, th.bg, th.rule);
+                      fb.fillRect(0, 26, 320, 3, th.rule);
+                      fb.fillRect(0, 26, (pct * 320) / 100, 3, th.acc);
+                      fb.fillRect(0, 224, 320, 16, th.bg);
+                      drawUTF8Center("Joy:পেজ  B1:মেনু  B3:HUD/থিম  B2:ফিরুন", 160, 226, 11, th.hint);
+                  }
+                  fb.pushSprite(0, 0);
+              } else if (pg == PG_READER_MENU) {
+                  SavedProg *sp = findSavedDoc(cur_doc_id);
+                  int nbm = sp ? (int)sp->bms.size() : 0;
+                  std::vector<String> t = {
+                      "অধ্যায় (সূচিপত্র)",
+                      "এখানে বুকমার্ক যোগ করুন",
+                      "সংরক্ষিত বুকমার্ক",
+                      "ব্রাইটনেস: " + String(app_bl) + "%",
+                      "ফন্ট সাইজ: " + String(font_sz) + "px",
+                      "থিম: " + String(THEMES[theme_idx].name),
+                      "মাল্টিবুট লঞ্চারে ফিরুন"
+                  };
+                  std::vector<String> tg = {
+                      String((int)chapters.size()) + "টি", "+BM", String(nbm) + "টি",
+                      String(app_bl) + "%", String(font_sz) + "PX", THEMES[theme_idx].name, "EXIT"
+                  };
+                  menu_sel %= (int)t.size();
+                  drawListFrame("রিডার মেনু", cur_doc_fmt, THEMES[theme_idx].name, t, tg, menu_sel, false,
+                                cur_doc_title, "U/D:নড়ান  L/R:BL  B1:পছন্দ  B2:পড়া");
+              } else if (pg == PG_TOC) {
+                  std::vector<String> t, tg;
+                  for (int i = 0; i < (int)chapters.size(); i++) {
+                      t.push_back(chapters[i].title);
+                      tg.push_back("CH " + String(i + 1));
+                  }
+                  toc_sel %= (int)t.size();
+                  drawListFrame("সূচিপত্র", "TOC", String((int)chapters.size()) + "টি", t, tg, toc_sel, false,
+                                cur_doc_title, "U/D:অধ্যায়  B1:যান  B2:ফিরুন");
+              } else if (pg == PG_BOOKMARKS) {
+                  SavedProg *sp = findSavedDoc(cur_doc_id);
+                  std::vector<String> t, tg;
+                  if (sp && !sp->bms.empty()) {
+                      for (auto &b : sp->bms) {
+                          t.push_back(b.snip);
+                          tg.push_back("C" + String(b.ch + 1) + "P" + String(b.pg + 1));
+                      }
+                      bm_sel %= (int)t.size();
+                  } else {
+                      t.push_back("কোনো বুকমার্ক নেই"); tg.push_back("");
+                      bm_sel = 0;
+                  }
+                  drawListFrame("বুকমার্ক", "BM", String(sp ? (int)sp->bms.size() : 0) + "টি", t, tg, bm_sel, false,
+                                cur_doc_title, "U/D:পছন্দ  B1:যান  B3:মুছুন  B2:ফিরুন");
+              } else if (pg == PG_EXIT_CONFIRM) {
+                  fb.fillSprite(COL_BLACK);
+                  fb.drawRoundRect(30, 45, 260, 140, 8, COL_GREEN);
+                  drawUTF8Center("লঞ্চারে ফিরবেন?", 160, 62, 18, COL_GREEN);
+                  drawUTF8Center("Multi-Boot Launcher-এ রিবুট হবে", 160, 94, 14, COL_WHITE);
+                  fb.fillRoundRect(52, 128, 90, 34, 6, exit_sel == 0 ? COL_YELLOW : 0x18E3);
+                  drawUTF8Center("হ্যাঁ", 97, 136, 16, exit_sel == 0 ? COL_BLACK : COL_WHITE);
+                  fb.fillRoundRect(178, 128, 90, 34, 6, exit_sel == 1 ? COL_RED : 0x18E3);
+                  drawUTF8Center("না", 223, 136, 16, COL_WHITE);
+                  fb.pushSprite(0, 0);
+              }
+          }
+
+          // ===================================================================
+          // === ACTIONS: FETCH RSS, WIKI, BOOKS ===============================
+          // ===================================================================
+          void openFeed(const String &title, const String &u1, const String &u2 = "") {
+              String xml;
+              drawLoadingOverlay("RSS লোড হচ্ছে...", title, 15);
+              bool ok = httpGetString(u1, xml, 220000);
+              if (ok) {
+                  parseRssXml(xml, title);
+                  if (rss_items.empty()) ok = false;
+              }
+              if (!ok && u2.length() > 0) {
+                  xml = "";
+                  drawLoadingOverlay("বিকল্প সোর্স...", title, 25);
+                  if (httpGetString(u2, xml, 220000)) {
+                      parseRssXml(xml, title);
+                  }
+              }
+              if (rss_items.empty()) {
+                  setStatus("ফিড পাওয়া যায়নি");
+                  renderScreen();
+                  return;
+              }
+              list_sel = 0;
+              pg = PG_RSS_LIST;
+              renderScreen();
+          }
+
+          void openWikiArticle(const String &title, bool is_random = false) {
+              String url = is_random
+                  ? "https://bn.wikipedia.org/w/api.php?action=query&generator=random&grnnamespace=0&grnlimit=1&prop=extracts|description&explaintext=1&format=json"
+                  : "https://bn.wikipedia.org/w/api.php?action=query&titles=" + urlEncode(title) + "&redirects=1&prop=extracts|description&explaintext=1&format=json";
+              String json_str;
+              drawLoadingOverlay("উইকিপিডিয়া লোড...", is_random ? "যেকোনো নিবন্ধ" : title, 20);
+              if (!httpGetString(url, json_str, 260000)) { setStatus("লোড ব্যর্থ"); renderScreen(); return; }
+
+              JsonDocument doc;
+              if (deserializeJson(doc, json_str)) { setStatus("ডেটা এরর"); renderScreen(); return; }
+              JsonObject pages_obj = doc["query"]["pages"].as<JsonObject>();
+              if (pages_obj.isNull()) { setStatus("পাওয়া যায়নি"); renderScreen(); return; }
+              JsonObject p = pages_obj.begin()->value().as<JsonObject>();
+              if (!p["missing"].isNull()) { setStatus("নিবন্ধ নেই"); renderScreen(); return; }
+
+              closeEpub();
+              cur_doc_title = p["title"] | title;
+              cur_doc_sub = p["description"] | "বাংলা উইকিপিডিয়া";
+              String ext = p["extract"] | "";
+              cur_doc_id = "";
+              cur_doc_fmt = "WIKI";
+              cur_doc_src = "wiki";
+              formatTextChapters(ext, false);
+              pg = PG_READER;
+              hud_vis = true; hud_until = millis() + 2600;
+              loadChapter(0, 0);
+              renderScreen();
+          }
+
+          void searchWiki(const String &q) {
+              String url = "https://bn.wikipedia.org/w/api.php?action=opensearch&search=" + urlEncode(q) + "&limit=10&namespace=0&format=json";
+              String js;
+              drawLoadingOverlay("উইকি খোঁজা হচ্ছে...", q, 25);
+              if (!httpGetString(url, js, 80000)) { setStatus("সার্চ ব্যর্থ"); renderScreen(); return; }
+              JsonDocument doc;
+              wiki_results.clear();
+              if (!deserializeJson(doc, js)) {
+                  for (JsonVariant v : doc[1].as<JsonArray>()) wiki_results.push_back(v.as<String>());
+              }
+              list_sel = 0;
+              pg = PG_WIKI_RESULTS;
+              renderScreen();
+          }
+
+          void openLocalBook(const String &path, const String &title, const String &fmt, SavedProg *resume = nullptr) {
+              drawLoadingOverlay("বই খোলা হচ্ছে...", title, 30);
+              cur_doc_id = "f:" + path;
+              cur_doc_title = title;
+              cur_doc_sub = fmt + " ই-বুক";
+              cur_doc_fmt = fmt;
+              cur_doc_src = "local";
+              cur_doc_url = path;
+
+              if (fmt == "EPUB") {
+                  if (!openEpubFile(path, title)) { setStatus("EPUB খোলা যায়নি"); renderScreen(); return; }
+              } else {
+                  closeEpub();
+                  File f = LittleFS.open(path, "r");
+                  if (!f) { setStatus("ফাইল নেই"); renderScreen(); return; }
+                  String raw = f.readString();
+                  f.close();
+                  formatTextChapters(raw, fmt == "MD");
+              }
+
+              SavedProg *sp = resume ? resume : findSavedDoc(cur_doc_id);
+              pg = PG_READER;
+              hud_vis = true; hud_until = millis() + 2600;
+              loadChapter(sp ? sp->ch : 0, sp ? sp->pg : 0);
+              renderScreen();
+          }
+
+          // ===================================================================
+          // === SETUP & LOOP ==================================================
+          // ===================================================================
+          void setup() {
+              tft.init();
+              tft.setRotation(6);
+              tft.invertDisplay(false);
+              tft.fillScreen(COL_BLACK);
+
+              fb.setPsram(true);
+              fb.setColorDepth(16);
+              fb.createSprite(320, 240);
+              fb_buf = (uint16_t*)fb.getBuffer();
+
+              pinMode(PIN_B1, INPUT_PULLUP);
+              pinMode(PIN_B2, INPUT_PULLUP);
+              pinMode(PIN_B3, INPUT_PULLUP);
+
+              LittleFS.begin(false, "/vfs", 10, "vfs");
+              initTextEngine();
+              loadSharedConfigs();
+              scanLocalBooks();
+              last_input_ms = millis();
+              renderScreen();
+          }
+
+          void loop() {
+              static bool prev_b1 = false, prev_b2 = false, prev_b3 = false;
+              static unsigned long last_joy = 0, b3_hold_st = 0;
+
+              int jx = analogRead(PIN_JOY_X);
+              int jy = analogRead(PIN_JOY_Y);
+              bool up = (jx > 3000), dn = (jx < 1000), lt = (jy < 1000), rt = (jy > 3000);
+              bool b1 = readButtonEdge(PIN_B1, prev_b1);
+              bool b2 = readButtonEdge(PIN_B2, prev_b2);
+
+              bool b3_now = (digitalRead(PIN_B3) == LOW);
+              bool b3_short = false;
+              if (b3_now) {
+                  if (b3_hold_st == 0) b3_hold_st = millis();
+                  else if (millis() - b3_hold_st >= 2000 && pg != PG_EXIT_CONFIRM) {
+                      b3_hold_st = 0;
+                      if (pg == PG_READER) saveDocProgress(false);
+                      pg = PG_EXIT_CONFIRM;
+                      exit_sel = 1;
+                      renderScreen();
+                      return;
+                  }
+              } else {
+                  if (b3_hold_st > 0 && millis() - b3_hold_st < 2000) b3_short = true;
+                  b3_hold_st = 0;
+              }
+              prev_b3 = b3_now;
+
+              bool joy_ev = false;
+              bool j_u = false, j_d = false, j_l = false, j_r = false;
+              if ((up || dn || lt || rt) && millis() - last_joy > 175) {
+                  last_joy = millis();
+                  joy_ev = true;
+                  j_u = up; j_d = dn; j_l = lt; j_r = rt;
+              }
+
+              unsigned long now = millis();
+              if (b1 || b2 || b3_short || joy_ev) {
+                  last_input_ms = now;
+                  if (screen_sleeping) {
+                      screen_sleeping = false;
+                      setBacklight(app_bl);
+                      return;
+                  }
+              } else if (!screen_sleeping && (now - last_input_ms >= IDLE_OFF_MS)) {
+                  screen_sleeping = true;
+                  setBacklight(0);
+              }
+              if (screen_sleeping) { delay(40); return; }
+
+              if (pg == PG_READER && hud_vis && hud_until > 0 && (long)(now - hud_until) >= 0) {
+                  hud_vis = false;
+                  renderScreen();
+              }
+              if (status_msg.length() && (long)(now - status_until) >= 0) {
+                  status_msg = "";
+                  renderScreen();
+              }
+
+              if (pg == PG_EXIT_CONFIRM) {
+                  if (j_l) { exit_sel = 0; renderScreen(); }
+                  else if (j_r) { exit_sel = 1; renderScreen(); }
+                  else if (b1) {
+                      if (exit_sel == 0) exitToLauncher();
+                      else { pg = PG_HOME; renderScreen(); }
+                  } else if (b2) { pg = PG_HOME; renderScreen(); }
+                  delay(18); return;
+              }
+
+              if (b2) {
+                  if (pg == PG_HOME) { pg = PG_EXIT_CONFIRM; exit_sel = 1; renderScreen(); }
+                  else if (pg == PG_RSS_LIST || pg == PG_WIKI_RESULTS) { pg = PG_HOME; renderScreen(); }
+                  else if (pg == PG_TOC || pg == PG_BOOKMARKS) { pg = PG_READER_MENU; renderScreen(); }
+                  else if (pg == PG_READER_MENU) { pg = PG_READER; hud_vis = true; hud_until = now + 2200; renderScreen(); }
+                  else if (pg == PG_READER) {
+                      saveDocProgress(false);
+                      closeEpub();
+                      if (cur_doc_src == "rss") pg = PG_RSS_LIST;
+                      else if (cur_doc_src == "wiki" && !wiki_results.empty()) pg = PG_WIKI_RESULTS;
+                      else pg = PG_HOME;
+                      renderScreen();
+                  }
+                  delay(18); return;
+              }
+
+              if (pg == PG_HOME) {
+                  if (j_l) { home_tab = (home_tab + 3) % 4; home_sel = 0; renderScreen(); }
+                  else if (j_r) { home_tab = (home_tab + 1) % 4; home_sel = 0; renderScreen(); }
+                  else if (j_u) { home_sel--; if (home_sel < 0) home_sel = 999; renderScreen(); }
+                  else if (j_d) { home_sel++; renderScreen(); }
+                  else if (b3_short) {
+                      if (home_tab == 2) { scanLocalBooks(); setStatus("রিস্ক্যান সম্পন্ন"); renderScreen(); }
+                      else if (home_tab == 3 && home_sel >= (int)(sizeof(BN_BLOGS) / sizeof(BN_BLOGS[0]))) {
+                          int c_i = home_sel - (int)(sizeof(BN_BLOGS) / sizeof(BN_BLOGS[0]));
+                          if (c_i >= 0 && c_i < (int)custom_blogs.size()) {
+                              custom_blogs.erase(custom_blogs.begin() + c_i);
+                              saveCfg();
+                              home_sel = max(0, home_sel - 1);
+                              setStatus("মুছে ফেলা হয়েছে");
+                              renderScreen();
+                          }
+                      } else {
+                          ensureWiFi();
+                          renderScreen();
+                      }
+                  } else if (b1) {
+                      if (home_tab == 0) {
+                          auto &f = BN_NEWS[home_sel];
+                          if (String(f.url) == "search") {
+                              String q = askTextKB("সংবাদ খুঁজুন");
+                              if (q.length() > 0) {
+                                  openFeed("খবর: " + q, "https://news.google.com/rss/search?q=" + urlEncode(q) + "&hl=bn&gl=BD&ceid=BD:bn");
+                              } else renderScreen();
+                          } else {
+                              openFeed(f.title, f.url, f.fb_url);
+                          }
+                      } else if (home_tab == 1) {
+                          if (home_sel == 0) {
+                              String q = askTextKB("উইকিপিডিয়া সার্চ");
+                              if (q.length() > 0) searchWiki(q);
+                              else renderScreen();
+                          } else if (home_sel == 1) {
+                              wiki_results.clear();
+                              openWikiArticle("", true);
+                          } else {
+                              wiki_results.clear();
+                              openWikiArticle(WIKI_TOPICS[home_sel - 2], false);
+                          }
+                      } else if (home_tab == 2) {
+                          int ns = saved_books.size();
+                          if (home_sel < ns) {
+                              SavedProg sp = saved_books[home_sel];
+                              openLocalBook(sp.url, sp.title, sp.fmt, &sp);
+                          } else {
+                              int li = home_sel - ns;
+                              if (li >= 0 && li < (int)local_books.size()) {
+                                  openLocalBook(local_books[li].path, local_books[li].title, local_books[li].fmt);
+                              }
+                          }
+                      } else {
+                          int nb = sizeof(BN_BLOGS) / sizeof(BN_BLOGS[0]);
+                          if (home_sel < nb) {
+                              auto &b = BN_BLOGS[home_sel];
+                              if (String(b.url) == "blog_search") {
+                                  String q = askTextKB("বাংলা ব্লগ খুঁজুন");
+                                  if (q.length() > 0) {
+                                      openFeed("ব্লগ: " + q, "https://news.google.com/rss/search?q=" + urlEncode(q) + "&hl=bn&gl=BD&ceid=BD:bn");
+                                  } else renderScreen();
+                              } else if (String(b.url) == "add_blog") {
+                                  String u = askTextKB("ব্লগ RSS URL", "https://");
+                                  if (u.length() > 8 && u != "https://") {
+                                      if (!u.startsWith("http")) u = "https://" + u;
+                                      custom_blogs.push_back({u, u});
+                                      saveCfg();
+                                      setStatus("ব্লগ যুক্ত হয়েছে!");
+                                  }
+                                  renderScreen();
+                              } else {
+                                  openFeed(b.title, b.url, b.fb_url);
+                              }
+                          } else {
+                              int ci = home_sel - nb;
+                              if (ci >= 0 && ci < (int)custom_blogs.size()) {
+                                  openFeed(custom_blogs[ci].title, custom_blogs[ci].url);
+                              }
+                          }
+                      }
+                  }
+              } else if (pg == PG_RSS_LIST && !rss_items.empty()) {
+                  if (j_u) { list_sel = (list_sel + (int)rss_items.size() - 1) % (int)rss_items.size(); renderScreen(); }
+                  else if (j_d) { list_sel = (list_sel + 1) % (int)rss_items.size(); renderScreen(); }
+                  else if (b1) {
+                      auto &it = rss_items[list_sel];
+                      closeEpub();
+                      cur_doc_id = "";
+                      cur_doc_title = it.title;
+                      cur_doc_sub = cur_feed_title + (it.date.length() ? ("  " + it.date) : "");
+                      cur_doc_fmt = "RSS";
+                      cur_doc_src = "rss";
+                      chapters.clear();
+                      chapters.push_back({it.title, it.summary, ""});
+                      pg = PG_READER;
+                      hud_vis = true; hud_until = now + 2400;
+                      loadChapter(0, 0);
+                      renderScreen();
+                  }
+              } else if (pg == PG_WIKI_RESULTS && !wiki_results.empty()) {
+                  if (j_u) { list_sel = (list_sel + (int)wiki_results.size() - 1) % (int)wiki_results.size(); renderScreen(); }
+                  else if (j_d) { list_sel = (list_sel + 1) % (int)wiki_results.size(); renderScreen(); }
+                  else if (b1) { openWikiArticle(wiki_results[list_sel], false); }
+              } else if (pg == PG_READER) {
+                  if (j_u || j_l) {
+                      if (hud_vis) hud_vis = false;
+                      if (pg_idx > 0) { pg_idx--; renderScreen(); }
+                      else if (ch_idx > 0) { loadChapter(ch_idx - 1, 0, true); renderScreen(); }
+                      else if (cur_doc_src == "rss" && list_sel > 0) {
+                          list_sel--;
+                          auto &it = rss_items[list_sel];
+                          cur_doc_title = it.title;
+                          cur_doc_sub = cur_feed_title + (it.date.length() ? ("  " + it.date) : "");
+                          chapters[0].text = it.summary;
+                          loadChapter(0, 0);
+                          renderScreen();
+                      }
+                  } else if (j_d || j_r) {
+                      if (hud_vis) hud_vis = false;
+                      if (pg_idx < (int)pages.size() - 1) { pg_idx++; renderScreen(); }
+                      else if (ch_idx < (int)chapters.size() - 1) { loadChapter(ch_idx + 1, 0, false); renderScreen(); }
+                      else if (cur_doc_src == "rss" && list_sel < (int)rss_items.size() - 1) {
+                          list_sel++;
+                          auto &it = rss_items[list_sel];
+                          cur_doc_title = it.title;
+                          cur_doc_sub = cur_feed_title + (it.date.length() ? ("  " + it.date) : "");
+                          chapters[0].text = it.summary;
+                          loadChapter(0, 0);
+                          renderScreen();
+                      }
+                  } else if (b1) {
+                      pg = PG_READER_MENU;
+                      menu_sel = 0;
+                      renderScreen();
+                  } else if (b3_short) {
+                      if (!hud_vis) {
+                          hud_vis = true; hud_until = now + 3000;
+                          renderScreen();
+                      } else {
+                          theme_idx = (theme_idx + 1) % 4;
+                          saveCfg();
+                          hud_until = now + 3000;
+                          renderScreen();
+                      }
+                  }
+              } else if (pg == PG_READER_MENU) {
+                  if (j_u) { menu_sel = (menu_sel + 6) % 7; renderScreen(); }
+                  else if (j_d) { menu_sel = (menu_sel + 1) % 7; renderScreen(); }
+                  else if (j_l && menu_sel == 3) { app_bl = max(MIN_BL, min(MAX_BL, app_bl - 5)); setBacklight(app_bl); renderScreen(); }
+                  else if (j_r && menu_sel == 3) { app_bl = min(MAX_BL, max(MIN_BL, app_bl + 5)); setBacklight(app_bl); renderScreen(); }
+                  else if (b1) {
+                      if (menu_sel == 0) { toc_sel = ch_idx; pg = PG_TOC; renderScreen(); }
+                      else if (menu_sel == 1) { saveDocProgress(true); renderScreen(); }
+                      else if (menu_sel == 2) { bm_sel = 0; pg = PG_BOOKMARKS; renderScreen(); }
+                      else if (menu_sel == 3) {
+                          int cur = constrain(app_bl, MIN_BL, MAX_BL);
+                          app_bl = (cur >= MAX_BL) ? MIN_BL : min(MAX_BL, cur + 10);
+                          setBacklight(app_bl);
+                          renderScreen();
+                      } else if (menu_sel == 4) {
+                          font_sz = (font_sz == 15) ? 17 : ((font_sz == 17) ? 19 : ((font_sz == 19) ? 21 : 15));
+                          int old_p = pg_idx, old_n = max(1, (int)pages.size());
+                          loadChapter(ch_idx, 0);
+                          pg_idx = min((int)pages.size() - 1, (old_p * (int)pages.size()) / old_n);
+                          saveCfg();
+                          renderScreen();
+                      } else if (menu_sel == 5) {
+                          theme_idx = (theme_idx + 1) % 4;
+                          saveCfg();
+                          renderScreen();
+                      } else if (menu_sel == 6) {
+                          saveDocProgress(false);
+                          pg = PG_EXIT_CONFIRM; exit_sel = 1;
+                          renderScreen();
+                      }
+                  }
+              } else if (pg == PG_TOC && !chapters.empty()) {
+                  if (j_u) { toc_sel = (toc_sel + (int)chapters.size() - 1) % (int)chapters.size(); renderScreen(); }
+                  else if (j_d) { toc_sel = (toc_sel + 1) % (int)chapters.size(); renderScreen(); }
+                  else if (b1) { pg = PG_READER; hud_vis = false; loadChapter(toc_sel, 0); renderScreen(); }
+              } else if (pg == PG_BOOKMARKS) {
+                  SavedProg *sp = findSavedDoc(cur_doc_id);
+                  if (sp && !sp->bms.empty()) {
+                      if (j_u) { bm_sel = (bm_sel + (int)sp->bms.size() - 1) % (int)sp->bms.size(); renderScreen(); }
+                      else if (j_d) { bm_sel = (bm_sel + 1) % (int)sp->bms.size(); renderScreen(); }
+                      else if (b1) {
+                          int c = sp->bms[bm_sel].ch, p = sp->bms[bm_sel].pg;
+                          pg = PG_READER; hud_vis = true; hud_until = now + 2200;
+                          loadChapter(c, p); renderScreen();
+                      } else if (b3_short) {
+                          sp->bms.erase(sp->bms.begin() + bm_sel);
+                          saveCfg();
+                          bm_sel = max(0, bm_sel - 1);
+                          setStatus("বুকমার্ক মুছে ফেলা হয়েছে");
+                          renderScreen();
+                      }
+                  }
+              }
+              delay(18);
+          }
+          EOF
+
+      - name: Build Bangla Reader OS (.bin, Max 5MB for ota_0)
+        run: |
+          cd bn_os
+          set -o pipefail
+          MAX_SIZE=5242880
+          if ! pio run -e esp32-s3-bangla 2>&1 | tee build.log; then
+            echo "================ EXACT BUILD ERRORS ================"
+            grep -E -i -C 2 "error:|fatal error:|undefined reference|dangerous relocation|FAILED" build.log | tail -n 80 || tail -n 60 build.log
+            echo "===================================================="
+            exit 1
+          fi
+          BIN_PATH=".pio/build/esp32-s3-bangla/firmware.bin"
+          BIN_SIZE=$(stat -c%s "$BIN_PATH")
+          echo "Built firmware.bin size: $BIN_SIZE bytes (Max: $MAX_SIZE)"
+          if [ "$BIN_SIZE" -gt "$MAX_SIZE" ]; then
+            echo "ERROR: firmware.bin exceeds 5MB ota_0 partition limit!"
+            exit 1
+          fi
+          ls -lh "$BIN_PATH"
+
+      - name: Upload Bangla Reader OS (.bin)
+        uses: actions/upload-artifact@v4
+        with:
+          name: Bangla-Reader-OS-ota0
+          path: bn_os/.pio/build/esp32-s3-bangla/firmware.bin
+
+      - name: Upload Build Log on Failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bangla-build-log
+          path: bn_os/build.log
